@@ -156,6 +156,11 @@ bool runtime_editor_has_pending(void)
    return __atomic_load_n(&editor_state, __ATOMIC_ACQUIRE) == EDITOR_PENDING;
 }
 
+bool runtime_editor_is_running(void)
+{
+   return __atomic_load_n(&editor_state, __ATOMIC_ACQUIRE) == EDITOR_RUNNING;
+}
+
 bool runtime_editor_claim(void)
 {
    int expected = EDITOR_PENDING;

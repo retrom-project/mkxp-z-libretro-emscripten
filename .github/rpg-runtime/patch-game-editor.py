@@ -27,7 +27,8 @@ def patch_sandbox_h(source: str) -> str:
         source,
         "        bool transitioning;\n",
         "        bool transitioning;\n"
-        "        bool at_editor_safepoint;\n",
+        "        bool at_editor_safepoint;\n"
+        "        bool in_editor_call;\n",
     )
 
 
@@ -35,7 +36,7 @@ def patch_sandbox_cpp(source: str) -> str:
     return replace_exact(
         source,
         "trans_map(nullptr), transitioning(false) {",
-        "trans_map(nullptr), transitioning(false), at_editor_safepoint(false) {",
+        "trans_map(nullptr), transitioning(false), at_editor_safepoint(false), in_editor_call(false) {",
     )
 
 
@@ -60,6 +61,12 @@ def patch_binding_util_h(source: str) -> str:
         "    do { \\\n"
         "        using namespace ::mkxp_sandbox; \\\n"
         "        SANDBOX_AWAIT(mkxp_sandbox_pump_threads); \\\n"
+        "        if (sb().in_editor_call) { \\\n"
+        "            sb()._begin_yield(); \\\n"
+        "            BOOST_ASIO_CORO_YIELD; \\\n"
+        "            sb()._end_yield(); \\\n"
+        "            break; \\\n"
+        "        } \\\n"
         "        do { \\\n"
         "            sb().at_editor_safepoint = true; \\\n"
         "            sb()._begin_yield(); \\\n"
@@ -142,21 +149,21 @@ def patch_binding_util_cpp(source: str, script_bytes: bytes) -> str:
         "\n"
         "        VALUE operator()(VALUE req_str) {\n"
         "            BOOST_ASIO_CORO_REENTER (this) {\n"
-        "#ifdef MKXPZ_HAVE_SYNTAX_TRANSFORM_PATCHES\n"
-        "                sb().disable_syntax_transform_for_next_eval();\n"
-        "#endif // MKXPZ_HAVE_SYNTAX_TRANSFORM_PATCHES\n"
         '                SANDBOX_AWAIT_S(1, rb_intern, "MkxpRuntimeEditor");\n'
         "                SANDBOX_AWAIT_S(0, rb_const_defined, sb()->rb_cObject(), SANDBOX_SLOT(1));\n"
         "                if (SANDBOX_SLOT(0) == 0) {\n"
+        "#ifdef MKXPZ_HAVE_SYNTAX_TRANSFORM_PATCHES\n"
+        "                    sb().disable_syntax_transform_for_next_eval();\n"
+        "#endif // MKXPZ_HAVE_SYNTAX_TRANSFORM_PATCHES\n"
         "                    SANDBOX_AWAIT(rb_eval_string, (const char *)mkxp_game_editor_ruby_bytes);\n"
+        "#ifdef MKXPZ_HAVE_SYNTAX_TRANSFORM_PATCHES\n"
+        "                    sb().reset_syntax_transform_for_next_eval();\n"
+        "#endif // MKXPZ_HAVE_SYNTAX_TRANSFORM_PATCHES\n"
         "                }\n"
         "                SANDBOX_AWAIT_S(0, rb_const_get, sb()->rb_cObject(), SANDBOX_SLOT(1));\n"
         '                SANDBOX_AWAIT_S(1, rb_intern, "dispatch");\n'
         "                SANDBOX_AWAIT_S(2, rb_ll2inum, (int64_t)rgssVer);\n"
         "                SANDBOX_AWAIT_S(0, rb_funcall, SANDBOX_SLOT(0), SANDBOX_SLOT(1), 2, req_str, SANDBOX_SLOT(2));\n"
-        "#ifdef MKXPZ_HAVE_SYNTAX_TRANSFORM_PATCHES\n"
-        "                sb().reset_syntax_transform_for_next_eval();\n"
-        "#endif // MKXPZ_HAVE_SYNTAX_TRANSFORM_PATCHES\n"
         "            }\n"
         "            return SANDBOX_SLOT(0);\n"
         "        }\n"
@@ -170,6 +177,9 @@ def patch_binding_util_cpp(source: str, script_bytes: bytes) -> str:
         "\n"
         "        VALUE operator()(VALUE exception) {\n"
         "            BOOST_ASIO_CORO_REENTER (this) {\n"
+        "#ifdef MKXPZ_HAVE_SYNTAX_TRANSFORM_PATCHES\n"
+        "                sb().reset_syntax_transform_for_next_eval();\n"
+        "#endif // MKXPZ_HAVE_SYNTAX_TRANSFORM_PATCHES\n"
         "                SANDBOX_AWAIT_S(1, rb_obj_classname, exception);\n"
         '                LOG_PRINTF(RETRO_LOG_WARN, "[mkxp-z editor] rescued internal error (%s)\\n", (const char *)sb()->str(SANDBOX_SLOT(1)));\n'
         '                SANDBOX_AWAIT_S(0, rb_utf8_str_new_cstr, "{\\"type\\":\\"ERROR\\",\\"body\\":{\\"code\\":\\"RPG_GAME_EDITOR_UNAVAILABLE\\"}}");\n'
@@ -185,10 +195,12 @@ def patch_binding_util_cpp(source: str, script_bytes: bytes) -> str:
         "        if (!runtime_editor_claim()) {\n"
         "            return;\n"
         "        }\n"
+        "        sb().in_editor_call = true;\n"
         "        SANDBOX_AWAIT_S(0, rb_utf8_str_new, runtime_editor_claimed_data(), (wasm_ssize_t)runtime_editor_claimed_length());\n"
         "        SANDBOX_AWAIT_S(0, rb_rescue2, run_editor_func, SANDBOX_SLOT(0), run_editor_rescue, SANDBOX_NIL, sb()->rb_eException(), 0);\n"
         "        SANDBOX_AWAIT_S(1, rb_string_value_ptr, &SANDBOX_SLOT(0));\n"
         "        SANDBOX_AWAIT_S(2, get_bytesize, SANDBOX_SLOT(0));\n"
+        "        sb().in_editor_call = false;\n"
         "        if (SANDBOX_SLOT(2) == 0) {\n"
         '            runtime_editor_finish("", 0, false);\n'
         "        } else {\n"
@@ -202,6 +214,7 @@ def patch_binding_util_cpp(source: str, script_bytes: bytes) -> str:
         "#ifdef MKXPZ_HAVE_SYNTAX_TRANSFORM_PATCHES\n"
         "    sb().reset_syntax_transform_for_next_eval();\n"
         "#endif // MKXPZ_HAVE_SYNTAX_TRANSFORM_PATCHES\n"
+        "    sb().in_editor_call = false;\n"
         "    runtime_editor_abort_running();\n"
         "}\n"
     )
@@ -216,6 +229,7 @@ def patch_core_cpp(source: str) -> str:
         'extern "C" {\n'
         "void runtime_game_failed(void);\n"
         "bool runtime_editor_has_pending(void);\n"
+        "bool runtime_editor_is_running(void);\n"
         "bool runtime_editor_claim(void);\n"
         "void runtime_editor_finish(const char *data, uint32_t len, bool ok);\n"
         "void runtime_editor_abort_running(void);\n"
@@ -235,11 +249,22 @@ def patch_core_cpp(source: str) -> str:
     poll_impl = (
         "#ifdef __EMSCRIPTEN__\n"
         'extern "C" void mkxp_runtime_poll_editor(void) {\n'
-        "    if (!runtime_editor_has_pending()) {\n"
+        "    const bool running = runtime_editor_is_running();\n"
+        "    const bool pending = runtime_editor_has_pending();\n"
+        "    if (!running && !pending) {\n"
         "        return;\n"
         "    }\n"
         "    if (!mkxp_retro::sandbox.has_value() || !shared_state_initialized.load_relaxed() ||\n"
-        "        frame_count == 0 || !sb().at_editor_safepoint || sb().sandbox_yield_state == 2) {\n"
+        "        frame_count == 0) {\n"
+        "        if (running) {\n"
+        "            runtime_editor_abort_running();\n"
+        "        } else if (runtime_editor_claim()) {\n"
+        '            static const char not_ready[] = "{\\"type\\":\\"ERROR\\",\\"body\\":{\\"code\\":\\"RPG_GAME_EDITOR_NOT_READY\\"}}";\n'
+        "            runtime_editor_finish(not_ready, (uint32_t)(sizeof(not_ready) - 1), true);\n"
+        "        }\n"
+        "        return;\n"
+        "    }\n"
+        "    if (!running && (!sb().at_editor_safepoint || sb().sandbox_yield_state == 2)) {\n"
         "        if (runtime_editor_claim()) {\n"
         '            static const char not_ready[] = "{\\"type\\":\\"ERROR\\",\\"body\\":{\\"code\\":\\"RPG_GAME_EDITOR_NOT_READY\\"}}";\n'
         "            runtime_editor_finish(not_ready, (uint32_t)(sizeof(not_ready) - 1), true);\n"
@@ -256,7 +281,7 @@ def patch_core_cpp(source: str) -> str:
         "        deinit_sandbox();\n"
         "        return;\n"
         "    }\n"
-        "    if (runtime_editor_has_pending()) {\n"
+        "    if (!running && runtime_editor_has_pending()) {\n"
         "        runtime_editor_abort_running();\n"
         "    }\n"
         "}\n"

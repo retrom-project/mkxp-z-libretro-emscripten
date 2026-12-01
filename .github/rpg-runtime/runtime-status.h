@@ -14,9 +14,10 @@ bool runtime_take_exit_request(void);
 
 enum {
    RUNTIME_EDITOR_MAX_REQUEST_BYTES = 16384,
-   RUNTIME_EDITOR_MAX_RESPONSE_BYTES = 65536
+   RUNTIME_EDITOR_MAX_RESPONSE_BYTES = 262144
 };
 bool runtime_editor_has_pending(void);
+bool runtime_editor_is_running(void);
 bool runtime_editor_claim(void);
 const char *runtime_editor_claimed_data(void);
 uint32_t runtime_editor_claimed_length(void);

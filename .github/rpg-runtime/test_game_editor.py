@@ -37,6 +37,7 @@ def compile_status_lib(directory: str) -> ctypes.CDLL:
     lib.runtime_editor_response_length.restype = ctypes.c_uint32
     lib.runtime_editor_reset.restype = None
     lib.runtime_editor_has_pending.restype = ctypes.c_bool
+    lib.runtime_editor_is_running.restype = ctypes.c_bool
     lib.runtime_editor_claim.restype = ctypes.c_bool
     lib.runtime_editor_claimed_data.restype = ctypes.c_char_p
     lib.runtime_editor_claimed_length.restype = ctypes.c_uint32
@@ -62,6 +63,8 @@ class MkxpGameEditorTests(unittest.TestCase):
             self.assertEqual(lib.runtime_editor_poll(), 0)
 
             self.assertTrue(lib.runtime_editor_claim())
+            self.assertTrue(lib.runtime_editor_is_running())
+            self.assertFalse(lib.runtime_editor_has_pending())
             self.assertFalse(lib.runtime_editor_claim())
             self.assertEqual(lib.runtime_editor_claimed_length(), len(payload))
             self.assertEqual(lib.runtime_editor_claimed_data(), payload)
@@ -69,16 +72,25 @@ class MkxpGameEditorTests(unittest.TestCase):
 
             reply = b'{"type":"EDITOR_CATEGORIES_RESULT","body":{"categories":[]}}'
             lib.runtime_editor_finish(reply, len(reply), True)
+            self.assertFalse(lib.runtime_editor_is_running())
             self.assertEqual(lib.runtime_editor_poll(), 1)
             self.assertEqual(lib.runtime_editor_response_length(), len(reply))
             self.assertEqual(lib.runtime_editor_response_buffer(), reply)
             lib.runtime_editor_reset()
             self.assertEqual(lib.runtime_editor_poll(), 0)
 
-            # Oversized response is rejected cleanly with RPG_GAME_EDITOR_TOO_LARGE
+            # Maximum 256 KiB response succeeds; 256 KiB + 1 is rejected cleanly
             self.assertEqual(lib.runtime_editor_submit(payload), 1)
             self.assertTrue(lib.runtime_editor_claim())
-            huge = b"a" * 65537
+            max_ok = b"a" * 262144
+            lib.runtime_editor_finish(max_ok, len(max_ok), True)
+            self.assertEqual(lib.runtime_editor_poll(), 1)
+            self.assertEqual(lib.runtime_editor_response_length(), 262144)
+            lib.runtime_editor_reset()
+
+            self.assertEqual(lib.runtime_editor_submit(payload), 1)
+            self.assertTrue(lib.runtime_editor_claim())
+            huge = b"a" * 262145
             lib.runtime_editor_finish(huge, len(huge), True)
             self.assertEqual(lib.runtime_editor_poll(), -1)
             self.assertIn(b"RPG_GAME_EDITOR_TOO_LARGE", lib.runtime_editor_response_buffer())
@@ -87,13 +99,16 @@ class MkxpGameEditorTests(unittest.TestCase):
             # Abort flushes pending and running requests cleanly
             self.assertEqual(lib.runtime_editor_submit(payload), 1)
             lib.runtime_editor_abort_running()
+            self.assertFalse(lib.runtime_editor_is_running())
             self.assertEqual(lib.runtime_editor_poll(), -1)
             self.assertIn(b"RPG_GAME_EDITOR_UNAVAILABLE", lib.runtime_editor_response_buffer())
             lib.runtime_editor_reset()
 
             self.assertEqual(lib.runtime_editor_submit(payload), 1)
             self.assertTrue(lib.runtime_editor_claim())
+            self.assertTrue(lib.runtime_editor_is_running())
             lib.runtime_editor_abort_running()
+            self.assertFalse(lib.runtime_editor_is_running())
             self.assertEqual(lib.runtime_editor_poll(), -1)
             self.assertIn(b"RPG_GAME_EDITOR_UNAVAILABLE", lib.runtime_editor_response_buffer())
 
@@ -107,15 +122,29 @@ class MkxpGameEditorTests(unittest.TestCase):
             ("mkxp-z/binding-sandbox/binding-util.cpp", lambda src: patcher.patch_binding_util_cpp(src, script_bytes)),
             ("mkxp-z/src/core.cpp", patcher.patch_core_cpp),
         )
+        patched_map = {}
         for relative, fn in cases:
             with self.subTest(file=relative):
                 source = (ROOT / relative).read_text(encoding="utf-8")
                 patched = fn(source)
+                patched_map[relative] = patched
                 self.assertNotEqual(patched, source)
                 with self.assertRaisesRegex(ValueError, "MKXP_GAME_EDITOR_SOURCE_INVALID"):
                     fn(patched)
                 with self.assertRaisesRegex(ValueError, "MKXP_GAME_EDITOR_SOURCE_INVALID"):
                     fn("// drifted source\n")
+
+        # Verify syntax transform disable wraps only rb_eval_string and resets before dispatch + in rescue
+        util_cpp = patched_map["mkxp-z/binding-sandbox/binding-util.cpp"]
+        run_func = util_cpp.split("static VALUE run_editor_func", 1)[1].split("static VALUE run_editor_rescue", 1)[0]
+        self.assertLess(run_func.index("disable_syntax_transform_for_next_eval"), run_func.index("rb_eval_string"))
+        self.assertLess(run_func.index("rb_eval_string"), run_func.index("reset_syntax_transform_for_next_eval"))
+        self.assertLess(run_func.index("reset_syntax_transform_for_next_eval"), run_func.index('"dispatch"'))
+        rescue_func = util_cpp.split("static VALUE run_editor_rescue", 1)[1].split("void _sandbox_yield_run_editor", 1)[0]
+        self.assertIn("reset_syntax_transform_for_next_eval", rescue_func)
+        # Verify nested SANDBOX_YIELD guard and paused in-flight pumping
+        self.assertIn("if (sb().in_editor_call)", patched_map["mkxp-z/binding-sandbox/binding-util.h"])
+        self.assertIn("runtime_editor_is_running()", patched_map["mkxp-z/src/core.cpp"])
 
     def test_ruby_editor_supports_xp_vx_vxace_and_structured_variables(self):
         script_path = RECIPE / "game-editor.rb"
