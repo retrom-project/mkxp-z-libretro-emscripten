@@ -61,7 +61,8 @@ class RuntimeStatusTests(unittest.TestCase):
         loop = patched.split("void emscripten_mainloop(void)", 1)[1]
         self.assertLess(loop.index("runtime_take_exit_request()"), loop.index("config_get_ptr()"))
         self.assertLess(loop.index("main_exit(NULL)"), loop.index("emscripten_force_exit(0)"))
-        self.assertLess(loop.index("emscripten_force_exit(0)"), loop.index("platform_emscripten_should_drop_iter()"))
+        self.assertLess(loop.index("emscripten_force_exit(0)"), loop.index("mkxp_runtime_poll_editor()"))
+        self.assertLess(loop.index("mkxp_runtime_poll_editor()"), loop.index("platform_emscripten_should_drop_iter()"))
         with self.assertRaises(ValueError):
             patch.patch_mainloop(patched)
         with self.assertRaises(ValueError):

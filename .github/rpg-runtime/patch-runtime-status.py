@@ -129,7 +129,9 @@ def patch_mainloop(source: str) -> str:
         "         else if (!command_event_main_state(CMD_EVENT_LOAD_STATE))\n"
         "            runtime_state_finished(false);\n"
         "      }\n"
-        "   }\n",
+        "   }\n"
+        "   if (runtime_editor_has_pending())\n"
+        "      mkxp_runtime_poll_editor();\n",
     )
 
 

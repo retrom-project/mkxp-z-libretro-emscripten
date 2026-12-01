@@ -24,6 +24,9 @@ class ReleaseAssetsTests(unittest.TestCase):
             "retromContentBridge", "content-io-v1", "readIntoById", contract_hash,
             "_runtime_get_frame_count", "_runtime_get_state_result", "_runtime_get_game_result",
             "_runtime_request_state", "_runtime_request_exit",
+            "_runtime_editor_submit", "_runtime_editor_poll",
+            "_runtime_editor_response_buffer", "_runtime_editor_response_length",
+            "_runtime_editor_reset",
         )).encode().ljust(200_000, b" ")
         (self.output / "mkxp-z_libretro.js").write_bytes(javascript)
         with (self.output / "mkxp-z_libretro.wasm").open("wb") as wasm:

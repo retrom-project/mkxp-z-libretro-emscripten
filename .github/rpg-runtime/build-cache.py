@@ -90,6 +90,8 @@ def core_key(source: Path) -> str:
         "startup_patch": digest(source / ".github/rpg-runtime/patch-startup.py"),
         "binding_cleanup_patch": digest(source / ".github/rpg-runtime/patch-binding-cleanup.py"),
         "ruby_compat_patch": digest(source / ".github/rpg-runtime/patch-ruby-compat.py"),
+        "game_editor_patch": digest(source / ".github/rpg-runtime/patch-game-editor.py"),
+        "game_editor_ruby": digest(source / ".github/rpg-runtime/game-editor.rb"),
         "zip_stat_patch": digest(source / ".github/rpg-runtime/physfs-metadata-stat.patch"),
     }
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()

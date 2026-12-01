@@ -1,0 +1,543 @@
+"""Regressions for the mkxp-z C editor mailbox, source patcher, and RGSS1/2/3 Ruby editor."""
+
+from __future__ import annotations
+
+import ctypes
+import importlib.util
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+RECIPE = Path(__file__).resolve().parent
+ROOT = RECIPE.parents[1]
+
+
+def load_patcher():
+    spec = importlib.util.spec_from_file_location("patch_game_editor", RECIPE / "patch-game-editor.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def compile_status_lib(directory: str) -> ctypes.CDLL:
+    output = Path(directory) / "status.so"
+    subprocess.run([
+        "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+        str(RECIPE / "runtime-status.c"), "-o", str(output),
+    ], check=True, capture_output=True)
+    lib = ctypes.CDLL(str(output))
+    lib.runtime_editor_submit.argtypes = [ctypes.c_char_p]
+    lib.runtime_editor_submit.restype = ctypes.c_int
+    lib.runtime_editor_poll.restype = ctypes.c_int
+    lib.runtime_editor_response_buffer.restype = ctypes.c_char_p
+    lib.runtime_editor_response_length.restype = ctypes.c_uint32
+    lib.runtime_editor_reset.restype = None
+    lib.runtime_editor_has_pending.restype = ctypes.c_bool
+    lib.runtime_editor_claim.restype = ctypes.c_bool
+    lib.runtime_editor_claimed_data.restype = ctypes.c_char_p
+    lib.runtime_editor_claimed_length.restype = ctypes.c_uint32
+    lib.runtime_editor_finish.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_bool]
+    lib.runtime_editor_finish.restype = None
+    lib.runtime_editor_abort_running.restype = None
+    return lib
+
+
+class MkxpGameEditorTests(unittest.TestCase):
+    def test_editor_mailbox_lifecycle_bounds_and_abort(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lib = compile_status_lib(directory)
+            self.assertEqual(lib.runtime_editor_poll(), 0)
+            self.assertFalse(lib.runtime_editor_has_pending())
+            self.assertEqual(lib.runtime_editor_submit(b""), 0)
+            self.assertEqual(lib.runtime_editor_submit(b"x" * 16385), 0)
+
+            payload = b'{"type":"EDITOR_CATEGORIES","body":{}}'
+            self.assertEqual(lib.runtime_editor_submit(payload), 1)
+            self.assertTrue(lib.runtime_editor_has_pending())
+            self.assertEqual(lib.runtime_editor_submit(payload), 0)
+            self.assertEqual(lib.runtime_editor_poll(), 0)
+
+            self.assertTrue(lib.runtime_editor_claim())
+            self.assertFalse(lib.runtime_editor_claim())
+            self.assertEqual(lib.runtime_editor_claimed_length(), len(payload))
+            self.assertEqual(lib.runtime_editor_claimed_data(), payload)
+            self.assertEqual(lib.runtime_editor_submit(payload), 0)
+
+            reply = b'{"type":"EDITOR_CATEGORIES_RESULT","body":{"categories":[]}}'
+            lib.runtime_editor_finish(reply, len(reply), True)
+            self.assertEqual(lib.runtime_editor_poll(), 1)
+            self.assertEqual(lib.runtime_editor_response_length(), len(reply))
+            self.assertEqual(lib.runtime_editor_response_buffer(), reply)
+            lib.runtime_editor_reset()
+            self.assertEqual(lib.runtime_editor_poll(), 0)
+
+            # Oversized response is rejected cleanly with RPG_GAME_EDITOR_TOO_LARGE
+            self.assertEqual(lib.runtime_editor_submit(payload), 1)
+            self.assertTrue(lib.runtime_editor_claim())
+            huge = b"a" * 65537
+            lib.runtime_editor_finish(huge, len(huge), True)
+            self.assertEqual(lib.runtime_editor_poll(), -1)
+            self.assertIn(b"RPG_GAME_EDITOR_TOO_LARGE", lib.runtime_editor_response_buffer())
+            lib.runtime_editor_reset()
+
+            # Abort flushes pending and running requests cleanly
+            self.assertEqual(lib.runtime_editor_submit(payload), 1)
+            lib.runtime_editor_abort_running()
+            self.assertEqual(lib.runtime_editor_poll(), -1)
+            self.assertIn(b"RPG_GAME_EDITOR_UNAVAILABLE", lib.runtime_editor_response_buffer())
+            lib.runtime_editor_reset()
+
+            self.assertEqual(lib.runtime_editor_submit(payload), 1)
+            self.assertTrue(lib.runtime_editor_claim())
+            lib.runtime_editor_abort_running()
+            self.assertEqual(lib.runtime_editor_poll(), -1)
+            self.assertIn(b"RPG_GAME_EDITOR_UNAVAILABLE", lib.runtime_editor_response_buffer())
+
+    def test_patcher_applies_to_pristine_sources_and_fails_closed_on_drift(self):
+        patcher = load_patcher()
+        script_bytes = (RECIPE / "game-editor.rb").read_bytes()
+        cases = (
+            ("mkxp-z/binding-sandbox/sandbox.h", patcher.patch_sandbox_h),
+            ("mkxp-z/binding-sandbox/sandbox.cpp", patcher.patch_sandbox_cpp),
+            ("mkxp-z/binding-sandbox/binding-util.h", patcher.patch_binding_util_h),
+            ("mkxp-z/binding-sandbox/binding-util.cpp", lambda src: patcher.patch_binding_util_cpp(src, script_bytes)),
+            ("mkxp-z/src/core.cpp", patcher.patch_core_cpp),
+        )
+        for relative, fn in cases:
+            with self.subTest(file=relative):
+                source = (ROOT / relative).read_text(encoding="utf-8")
+                patched = fn(source)
+                self.assertNotEqual(patched, source)
+                with self.assertRaisesRegex(ValueError, "MKXP_GAME_EDITOR_SOURCE_INVALID"):
+                    fn(patched)
+                with self.assertRaisesRegex(ValueError, "MKXP_GAME_EDITOR_SOURCE_INVALID"):
+                    fn("// drifted source\n")
+
+    def test_ruby_editor_supports_xp_vx_vxace_and_structured_variables(self):
+        script_path = RECIPE / "game-editor.rb"
+        harness = r'''
+require "json"
+load ARGV[0]
+
+def assert_eq(actual, expected, msg = "")
+  raise "ASSERT_EQ FAILED #{msg}: expected #{expected.inspect}, got #{actual.inspect}" unless actual == expected
+end
+
+def call_editor(ver, type, body = {})
+  raw = MkxpRuntimeEditor.dispatch(JSON.generate({ "type" => type, "body" => body }), ver)
+  JSON.parse(raw)
+end
+
+# 1. JSON parser/serializer edge cases (UTF-8, surrogate pair emoji, control escapes)
+parsed = MkxpRuntimeEditor::Json.parse('{"text":"你好\uD83D\uDE00\n\t\"\\\\","num":-3.5,"int":42,"ok":true,"no":false,"nil":null}')
+assert_eq(parsed["text"], "你好😀\n\t\"\\", "json utf8+surrogate")
+assert_eq(parsed["num"], -3.5, "json float")
+assert_eq(parsed["int"], 42, "json int")
+dumped = MkxpRuntimeEditor::Json.dump(parsed)
+assert_eq(JSON.parse(dumped), parsed, "json roundtrip")
+
+# Common fake RGSS structs
+FakeData = Struct.new(:id, :name, :final_level, :max_level, :zero_hp)
+FakeSystem = Struct.new(:variables, :switches)
+FakeMapInfo = Struct.new(:name)
+FakeCond = Struct.new(:self_switch_valid, :self_switch_ch)
+FakeGraphic = Struct.new(:tile_id, :character_name)
+FakeCmd = Struct.new(:code, :parameters)
+FakePage = Struct.new(:condition, :graphic, :list)
+FakeEvent = Struct.new(:id, :name, :x, :y, :pages)
+FakeMap = Struct.new(:events)
+
+class FakeGameMap
+  attr_accessor :need_refresh
+  def initialize(map_id, map)
+    @map_id = map_id
+    @map = map
+    @need_refresh = false
+  end
+  def map_id; @map_id; end
+  def set_map_id(v); @map_id = v; end
+end
+
+class FakeSwitches
+  def initialize; @d = []; end
+  def [](i); @d[i] || false; end
+  def []=(i, v); @d[i] = v; end
+end
+
+class FakeVariables
+  def initialize; @d = []; end
+  def [](i); @d[i].nil? ? 0 : @d[i]; end
+  def []=(i, v); @d[i] = v; end
+end
+
+class FakeSelfSwitches
+  def initialize; @d = {}; end
+  def [](k); @d[k] == true; end
+  def []=(k, v); @d[k] = v; end
+end
+
+class FakePlayer
+  attr_reader :refreshed
+  def initialize; @refreshed = 0; end
+  def refresh; @refreshed += 1; end
+end
+
+# Shared maps for load_data stub
+$loaded_paths = []
+$fake_files = {}
+module Kernel
+  def load_data(path)
+    $loaded_paths << path
+    $fake_files.fetch(path)
+  end
+end
+
+# --- RGSS 1 (XP) ---
+class XpActor
+  attr_reader :id, :name, :hp, :sp, :level, :exp, :maxhp, :maxsp, :str, :dex, :agi, :int, :class_id
+  def initialize(id, name, class_id = 1)
+    @id = id; @name = name; @class_id = class_id
+    @hp = 50; @sp = 20; @level = 3; @exp = 120
+    @maxhp = 100; @maxsp = 40; @str = 12; @dex = 11; @agi = 10; @int = 9
+    @skills = []; @states = []
+  end
+  def hp=(v); @hp = [[v, @maxhp].min, 0].max; end
+  def sp=(v); @sp = [[v, @maxsp].min, 0].max; end
+  def level=(v); @level = [[v, 99].min, 1].max; end
+  def exp=(v); @exp = [[v, 9999999].min, 0].max; end
+  def maxhp=(v); @maxhp = [[v, 999999].min, 1].max; @hp = [@hp, @maxhp].min; end
+  def maxsp=(v); @maxsp = [[v, 9999].min, 0].max; @sp = [@sp, @maxsp].min; end
+  def str=(v); @str = [[v, 999].min, 1].max; end
+  def dex=(v); @dex = [[v, 999].min, 1].max; end
+  def agi=(v); @agi = [[v, 999].min, 1].max; end
+  def int=(v); @int = [[v, 999].min, 1].max; end
+  def skill_learn?(skill_id); raise "XP expects int" unless skill_id.is_a?(Integer); @skills.include?(skill_id); end
+  def learn_skill(id); @skills << id unless @skills.include?(id); end
+  def forget_skill(id); @skills.delete(id); end
+  def state?(id); @states.include?(id); end
+  def add_state(id); return if id == 3; @states << id unless @states.include?(id); end # 3 is immune
+  def remove_state(id); @states.delete(id); end
+  def class_id=(cid); @class_id = cid; end
+end
+
+class XpParty
+  attr_reader :actors, :gold
+  def initialize(actors)
+    @actors = actors; @gold = 100
+    @items = {}; @weapons = {}; @armors = {}
+  end
+  def gain_gold(n); @gold = [[@gold + n, 0].max, 9999999].min; end
+  def item_number(id); @items[id] || 0; end
+  def weapon_number(id); @weapons[id] || 0; end
+  def armor_number(id); @armors[id] || 0; end
+  def gain_item(id, n); @items[id] = [[item_number(id) + n, 0].max, 99].min; end
+  def gain_weapon(id, n); @weapons[id] = [[weapon_number(id) + n, 0].max, 99].min; end
+  def gain_armor(id, n); @armors[id] = [[armor_number(id) + n, 0].max, 99].min; end
+  def add_actor(id); a = $game_actors[id]; @actors << a if @actors.size < 4 && !@actors.include?(a); end
+  def remove_actor(id); @actors.delete($game_actors[id]); end
+end
+
+$data_system = FakeSystem.new(["", "", "Quest", "Struct"], ["", "", "Door"])
+$data_items = [nil, FakeData.new(1, ""), FakeData.new(2, "Potion")]
+$data_weapons = [nil, FakeData.new(1, "Sword")]
+$data_armors = [nil, FakeData.new(1, "Shield")]
+$data_skills = [nil, FakeData.new(1, ""), FakeData.new(2, "Heal")]
+$data_states = [nil, FakeData.new(1, "KO", nil, nil, true), FakeData.new(2, "Poison", nil, nil, false), FakeData.new(3, "Immune", nil, nil, false)]
+$data_classes = [nil, FakeData.new(1, "Fighter"), FakeData.new(2, "Mage")]
+$data_actors = [nil, FakeData.new(1, "Alex", 99), FakeData.new(2, "Brian", 99), FakeData.new(3, "Carol", 99)]
+$game_actors = [nil, XpActor.new(1, "Alex"), XpActor.new(2, "Brian"), XpActor.new(3, "Carol")]
+$game_party = XpParty.new([$game_actors[1], $game_actors[2]])
+$game_switches = FakeSwitches.new
+$game_variables = FakeVariables.new
+$game_self_switches = FakeSelfSwitches.new
+$game_player = FakePlayer.new
+
+xp_map1 = FakeMap.new({
+  1 => FakeEvent.new(1, "Chest", 4, 5, [FakePage.new(FakeCond.new(true, "A"), FakeGraphic.new(0, ""), [FakeCmd.new(101, ["XP first line!"]), FakeCmd.new(0, [])])]),
+  2 => FakeEvent.new(2, "Unused", 1, 1, [FakePage.new(FakeCond.new(false, "A"), FakeGraphic.new(0, ""), [FakeCmd.new(0, [])])])
+})
+xp_map2 = FakeMap.new({
+  5 => FakeEvent.new(5, "Gate", 2, 3, [FakePage.new(FakeCond.new(true, "D"), FakeGraphic.new(0, "Door"), [FakeCmd.new(0, [])])])
+})
+$fake_files["Data/MapInfos.rxdata"] = { 1 => FakeMapInfo.new("Start"), 2 => FakeMapInfo.new("Cave") }
+$fake_files["Data/Map002.rxdata"] = xp_map2
+$game_map = FakeGameMap.new(0, xp_map1)
+
+# Title screen (not ready)
+cats = call_editor(1, "EDITOR_CATEGORIES")
+assert_eq(cats["type"], "EDITOR_CATEGORIES_RESULT")
+assert_eq(cats["body"]["categories"].length, 12)
+err = call_editor(1, "EDITOR_ENTRIES", { "category" => "gold", "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(err["type"], "ERROR")
+assert_eq(err["body"]["code"], "RPG_GAME_EDITOR_NOT_READY")
+
+# Enter map 1
+$game_map.set_map_id(1)
+res = call_editor(1, "EDITOR_SET", { "category" => "gold", "id" => "gold", "value" => 555 })
+assert_eq(res["body"]["entry"]["value"], 555)
+assert_eq($game_party.gold, 555)
+
+# XP items / weapons / armors (named first!)
+items = call_editor(1, "EDITOR_ENTRIES", { "category" => "items", "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(items["body"]["entries"].map { |e| e["id"] }, ["2", "1"])
+res = call_editor(1, "EDITOR_SET", { "category" => "items", "id" => "2", "value" => 7 })
+assert_eq(res["body"]["entry"]["value"], 7)
+assert_eq($game_map.need_refresh, true)
+res = call_editor(1, "EDITOR_SET", { "category" => "weapons", "id" => "1", "value" => 3 })
+assert_eq(res["body"]["entry"]["value"], 3)
+res = call_editor(1, "EDITOR_SET", { "category" => "armors", "id" => "1", "value" => 4 })
+assert_eq(res["body"]["entry"]["value"], 4)
+
+# XP actor stats (sp, str, dex, agi, int)
+res = call_editor(1, "EDITOR_SET", { "category" => "actors:1", "id" => "1:sp", "value" => 35 })
+assert_eq(res["body"]["entry"]["value"], 35)
+res = call_editor(1, "EDITOR_SET", { "category" => "actors:1", "id" => "1:str", "value" => 88 })
+assert_eq(res["body"]["entry"]["value"], 88)
+
+# XP skills (integer skill_id), states (excludes zero_hp, rejects immune), classes (rejects false)
+res = call_editor(1, "EDITOR_SET", { "category" => "skills:1", "id" => "1:2", "value" => true })
+assert_eq(res["body"]["entry"]["value"], true)
+states = call_editor(1, "EDITOR_ENTRIES", { "category" => "states:1", "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(states["body"]["entries"].map { |e| e["id"] }, ["1:2", "1:3"], "XP excludes zero_hp state")
+res = call_editor(1, "EDITOR_SET", { "category" => "states:1", "id" => "1:2", "value" => true })
+assert_eq(res["body"]["entry"]["value"], true)
+imm = call_editor(1, "EDITOR_SET", { "category" => "states:1", "id" => "1:3", "value" => true })
+assert_eq(imm["type"], "ERROR")
+assert_eq(imm["body"]["code"], "RPG_GAME_EDITOR_UNAVAILABLE")
+cls_bad = call_editor(1, "EDITOR_SET", { "category" => "classes:1", "id" => "1:1", "value" => false })
+assert_eq(cls_bad["type"], "ERROR")
+cls_ok = call_editor(1, "EDITOR_SET", { "category" => "classes:1", "id" => "1:2", "value" => true })
+assert_eq(cls_ok["body"]["entry"]["value"], true)
+assert_eq($game_actors[1].class_id, 2)
+
+# XP party add, reorder via @actors swap, remove, prevent removing last
+res = call_editor(1, "EDITOR_SET", { "category" => "party", "id" => "3", "value" => 3 })
+assert_eq(res["body"]["entry"]["value"], 3)
+res = call_editor(1, "EDITOR_SET", { "category" => "party", "id" => "3", "value" => 2 })
+assert_eq(res["body"]["entry"]["value"], 2)
+assert_eq($game_party.actors.map(&:id), [1, 3, 2])
+assert_eq($game_player.refreshed, 1)
+res = call_editor(1, "EDITOR_SET", { "category" => "party", "id" => "3", "value" => 0 })
+assert_eq(res["body"]["entry"]["value"], 0)
+call_editor(1, "EDITOR_SET", { "category" => "party", "id" => "2", "value" => 0 })
+last_rem = call_editor(1, "EDITOR_SET", { "category" => "party", "id" => "1", "value" => 0 })
+assert_eq(last_rem["type"], "ERROR")
+
+# Structured variables (Array + Hash with symbol & string keys + nil + float + frozen + copy-on-write)
+sibling = Object.new
+orig_hash = { "score" => 2.5, :rank => 1, "empty" => nil, "obj" => sibling, "arr" => [10, 20].freeze }
+$game_variables[3] = orig_hash
+vars = call_editor(1, "EDITOR_ENTRIES", { "category" => "variables", "query" => "Struct", "offset" => 0, "limit" => 40 })
+assert_eq(vars["body"]["entries"][0]["valueType"], "collection")
+children = call_editor(1, "EDITOR_ENTRIES", { "category" => "variables:3", "query" => "", "offset" => 0, "limit" => 40 })
+score_row = children["body"]["entries"].find { |e| e["label"] == "score" }
+rank_row = children["body"]["entries"].find { |e| e["label"] == ":rank" }
+empty_row = children["body"]["entries"].find { |e| e["label"] == "empty" }
+obj_row = children["body"]["entries"].find { |e| e["label"] == "obj" }
+arr_row = children["body"]["entries"].find { |e| e["label"] == "arr" }
+assert_eq(empty_row["valueType"], "null")
+assert_eq(obj_row["valueType"], "unsupported")
+# Reorder hash before writing score!
+$game_variables[3] = { :rank => 1, "obj" => sibling, "arr" => orig_hash["arr"], "score" => 2.5, "empty" => nil }
+upd = call_editor(1, "EDITOR_SET", { "category" => "variables:3", "id" => score_row["id"], "value" => 9.75 })
+assert_eq(upd["body"]["entry"]["value"], 9.75)
+assert_eq($game_variables[3]["score"], 9.75)
+assert_eq($game_variables[3]["obj"].equal?(sibling), true, "preserves sibling identity")
+upd2 = call_editor(1, "EDITOR_SET", { "category" => "variables:3", "id" => rank_row["id"], "value" => 5 })
+assert_eq(upd2["body"]["entry"]["value"], 5)
+assert_eq($game_variables[3][:rank], 5)
+# Frozen nested array entries are unsupported & non-writable
+fchildren = call_editor(1, "EDITOR_ENTRIES", { "category" => arr_row["children"], "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(fchildren["body"]["entries"][0]["valueType"], "unsupported")
+ferr = call_editor(1, "EDITOR_SET", { "category" => arr_row["children"], "id" => fchildren["body"]["entries"][0]["id"], "value" => 99 })
+assert_eq(ferr["type"], "ERROR")
+
+# XP self switches (code 101 first-line summary, on-demand Map002, reject unreferenced key)
+maps = call_editor(1, "EDITOR_SELF_SWITCH_MAPS", { "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(maps["body"]["currentMapId"], 1)
+assert_eq(maps["body"]["maps"].length, 2)
+evs1 = call_editor(1, "EDITOR_SELF_SWITCH_EVENTS", { "mapId" => 1, "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(evs1["body"]["events"].length, 1)
+assert_eq(evs1["body"]["events"][0]["pageUses"][0]["summary"], "首句：XP first line!")
+$game_map.need_refresh = false
+ss_ok = call_editor(1, "EDITOR_SELF_SWITCH_SET", { "mapId" => 1, "eventId" => 1, "key" => "A", "value" => true })
+assert_eq(ss_ok["body"]["event"]["switches"]["A"], true)
+assert_eq($game_map.need_refresh, true)
+ss_bad = call_editor(1, "EDITOR_SELF_SWITCH_SET", { "mapId" => 1, "eventId" => 1, "key" => "B", "value" => true })
+assert_eq(ss_bad["type"], "ERROR")
+evs2 = call_editor(1, "EDITOR_SELF_SWITCH_EVENTS", { "mapId" => 2, "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(evs2["body"]["events"][0]["pageUses"][0]["summary"], "有图像，无事件指令")
+assert_eq($loaded_paths.include?("Data/Map002.rxdata"), true)
+
+# --- RGSS 2 (VX) ---
+class VxActor
+  attr_reader :id, :name, :hp, :mp, :level, :exp, :maxhp, :maxmp, :atk, :def, :spi, :agi, :class_id
+  def initialize(id, name)
+    @id = id; @name = name; @class_id = 1
+    @hp = 60; @mp = 25; @level = 2; @exp = 80
+    @maxhp = 120; @maxmp = 50; @atk = 15; @def = 14; @spi = 13; @agi = 12
+    @skills = []; @states = []
+  end
+  def maxhp_limit; 9999; end
+  def hp=(v); @hp = v; end
+  def mp=(v); @mp = v; end
+  def change_level(v, _show); @level = v; end
+  def change_exp(v, _show); @exp = v; end
+  def maxhp=(v); @maxhp = v; end
+  def maxmp=(v); @maxmp = v; end
+  def atk=(v); @atk = v; end
+  def def=(v); @def = v; end
+  def spi=(v); @spi = v; end
+  def agi=(v); @agi = v; end
+  def skill_learn?(skill); raise "VX expects skill obj" unless skill.respond_to?(:id); @skills.include?(skill.id); end
+  def learn_skill(id); @skills << id unless @skills.include?(id); end
+  def forget_skill(id); @skills.delete(id); end
+  def state?(id); @states.include?(id); end
+  def add_state(id); @states << id unless @states.include?(id); end
+  def remove_state(id); @states.delete(id); end
+  def class_id=(cid); @class_id = cid; end
+end
+
+class VxParty
+  attr_reader :gold
+  def initialize(ids); @actors = ids; @gold = 300; @counts = {}; end
+  def gain_gold(n); @gold += n; end
+  def members; @actors.map { |i| $game_actors[i] }; end
+  def item_number(item); @counts[[item.class, item.id]] || 0; end
+  def gain_item(item, delta, _inc = false); @counts[[item.class, item.id]] = item_number(item) + delta; end
+  def add_actor(id); @actors << id if @actors.size < 4 && !@actors.include?(id); end
+  def remove_actor(id); @actors.delete(id); end
+end
+
+$data_actors = [nil, FakeData.new(1, "Ralph"), FakeData.new(2, "Ulrika"), FakeData.new(3, "Bennett"), FakeData.new(4, "Ylva"), FakeData.new(5, "Extra")]
+$game_actors = [nil, VxActor.new(1, "Ralph"), VxActor.new(2, "Ulrika"), VxActor.new(3, "Bennett"), VxActor.new(4, "Ylva"), VxActor.new(5, "Extra")]
+$game_party = VxParty.new([1, 2, 3, 4])
+$game_variables = FakeVariables.new
+$game_switches = FakeSwitches.new
+$game_self_switches = FakeSelfSwitches.new
+$game_player = FakePlayer.new
+$fake_files["Data/MapInfos.rvdata"] = { 1 => FakeMapInfo.new("Castle"), 2 => FakeMapInfo.new("Dungeon") }
+$fake_files["Data/Map002.rvdata"] = FakeMap.new({
+  3 => FakeEvent.new(3, "Lever", 6, 7, [FakePage.new(FakeCond.new(true, "B"), FakeGraphic.new(0, ""), [FakeCmd.new(405, ["Scrolling text!"])])])
+})
+$game_map = FakeGameMap.new(1, FakeMap.new({}))
+
+res = call_editor(2, "EDITOR_SET", { "category" => "actors:1", "id" => "1:spi", "value" => 77 })
+assert_eq(res["body"]["entry"]["value"], 77)
+res = call_editor(2, "EDITOR_SET", { "category" => "actors:1", "id" => "1:mp", "value" => 40 })
+assert_eq(res["body"]["entry"]["value"], 40)
+res = call_editor(2, "EDITOR_SET", { "category" => "skills:1", "id" => "1:2", "value" => true })
+assert_eq(res["body"]["entry"]["value"], true)
+res = call_editor(2, "EDITOR_SET", { "category" => "classes:1", "id" => "1:2", "value" => true })
+assert_eq(res["body"]["entry"]["value"], true)
+# VX max 4 members: adding 5th member fails closed with UNAVAILABLE
+full_err = call_editor(2, "EDITOR_SET", { "category" => "party", "id" => "5", "value" => 5 })
+assert_eq(full_err["type"], "ERROR")
+assert_eq(full_err["body"]["code"], "RPG_GAME_EDITOR_UNAVAILABLE")
+# VX swap order via @actors ID array
+swp = call_editor(2, "EDITOR_SET", { "category" => "party", "id" => "2", "value" => 1 })
+assert_eq(swp["body"]["entry"]["value"], 1)
+assert_eq($game_party.members.map(&:id), [2, 1, 3, 4])
+evs_vx = call_editor(2, "EDITOR_SELF_SWITCH_EVENTS", { "mapId" => 2, "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(evs_vx["body"]["events"][0]["pageUses"][0]["summary"], "首句：Scrolling text!")
+
+# --- RGSS 3 (VX Ace) ---
+class VxAceActor
+  attr_reader :id, :name, :hp, :mp, :tp, :level, :exp, :class_id
+  def initialize(id, name)
+    @id = id; @name = name; @class_id = 1
+    @hp = 80; @mp = 30; @tp = 15; @level = 5; @exp = 500
+    @params = [120, 60, 20, 18, 16, 14, 12, 10]
+    @skills = []; @states = []
+  end
+  def mhp; @params[0]; end
+  def mmp; @params[1]; end
+  def max_tp; 100; end
+  def max_level; 99; end
+  def param(i); @params[i]; end
+  def param_min(i); i == 1 ? 0 : 1; end
+  def param_max(_i); 9999; end
+  def add_param(i, d); @params[i] += d; end
+  def hp=(v); @hp = v; end
+  def mp=(v); @mp = v; end
+  def tp=(v); @tp = v; end
+  def change_level(v, _show); @level = v; end
+  def change_exp(v, _show); @exp = v; end
+  def skill_learn?(skill); raise "VX/Ace expects skill obj" unless skill.respond_to?(:id); @skills.include?(skill.id); end
+  def learn_skill(id); @skills << id unless @skills.include?(id); end
+  def forget_skill(id); @skills.delete(id); end
+  def death_state_id; 1; end
+  def state?(id); @states.include?(id); end
+  def add_state(id); @states << id unless @states.include?(id); end
+  def remove_state(id); @states.delete(id); end
+  def change_class(cid, keep_exp); raise "keep_exp must be true" unless keep_exp; @class_id = cid; end
+end
+
+class VxAceParty
+  attr_reader :gold
+  def initialize(ids); @actors = ids; @gold = 200; @counts = {}; end
+  def max_gold; 99_999_999; end
+  def gain_gold(n); @gold += n; end
+  def all_members; @actors.map { |i| $game_actors[i] }; end
+  def members; all_members; end
+  def item_number(item); @counts[[item.class, item.id]] || 0; end
+  def max_item_number(_item); 99; end
+  def gain_item(item, delta, _inc = false); @counts[[item.class, item.id]] = item_number(item) + delta; end
+  def add_actor(id); @actors << id unless @actors.include?(id); end
+  def remove_actor(id); @actors.delete(id); end
+  def swap_order(a, b); @actors[a], @actors[b] = @actors[b], @actors[a]; end
+end
+
+$game_actors = [nil, VxAceActor.new(1, "Eric"), VxAceActor.new(2, "Natalie")]
+$game_party = VxAceParty.new([1, 2])
+$game_variables = FakeVariables.new # New object triggers session path reset!
+$data_mapinfos = { 1 => FakeMapInfo.new("Town") }
+ace_map = FakeMap.new({
+  1 => FakeEvent.new(1, "NPC", 3, 4, [FakePage.new(FakeCond.new(true, "C"), FakeGraphic.new(0, ""), [
+    FakeCmd.new(101, ["Actor1", 0, 0, 2]),
+    FakeCmd.new(401, ["Hello from VX Ace!"])
+  ])])
+})
+$game_map = FakeGameMap.new(1, ace_map)
+
+# Stale path from previous session is rejected!
+stale = call_editor(3, "EDITOR_SET", { "category" => "variables:3", "id" => score_row["id"], "value" => 1 })
+assert_eq(stale["type"], "ERROR")
+
+# VXAce params, tp, skills (takes object), change_class, self-switch ignores code 101 face name
+res = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:atk", "value" => 99 })
+assert_eq(res["body"]["entry"]["value"], 99)
+res = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:tp", "value" => 75 })
+assert_eq(res["body"]["entry"]["value"], 75)
+res = call_editor(3, "EDITOR_SET", { "category" => "skills:1", "id" => "1:2", "value" => true })
+assert_eq(res["body"]["entry"]["value"], true)
+res = call_editor(3, "EDITOR_SET", { "category" => "classes:1", "id" => "1:2", "value" => true })
+assert_eq(res["body"]["entry"]["value"], true)
+res = call_editor(3, "EDITOR_SET", { "category" => "items", "id" => "2", "value" => 12 })
+assert_eq(res["body"]["entry"]["value"], 12)
+evs_ace = call_editor(3, "EDITOR_SELF_SWITCH_EVENTS", { "mapId" => 1, "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(evs_ace["body"]["events"][0]["pageUses"][0]["summary"], "首句：Hello from VX Ace!")
+
+# Byte-bounded pagination
+$data_system = FakeSystem.new([""] + (1..40).map { |i| "Var #{i}" }, [""])
+(1..40).each { |i| $game_variables[i] = "\0" * 500 }
+bounded = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables", "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(bounded["type"], "EDITOR_ENTRIES_RESULT")
+raise "expected byte-bounded pagination" unless bounded["body"]["nextOffset"] && bounded["body"]["nextOffset"] < 40
+
+puts "OK"
+'''
+        result = subprocess.run(
+            ["ruby", "-e", harness, str(script_path)],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
+        self.assertIn("OK", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
