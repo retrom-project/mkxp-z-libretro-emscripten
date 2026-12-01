@@ -385,7 +385,17 @@ module ::MkxpRuntimeEditor
       end
     end
 
+    def on_title_scene?
+      return false unless defined?(Scene_Title) && Scene_Title.is_a?(Class)
+      if defined?(SceneManager) && SceneManager.respond_to?(:scene)
+        return true if SceneManager.scene.is_a?(Scene_Title)
+      end
+      return true if defined?($scene) && $scene.is_a?(Scene_Title)
+      false
+    end
+
     def editor_ready?
+      return false if on_title_scene?
       !!($game_party && $game_variables && $game_switches && $data_system &&
          $game_map && $game_map.respond_to?(:map_id) &&
          (mid = $game_map.map_id).is_a?(Integer) && mid > 0)
@@ -407,16 +417,34 @@ module ::MkxpRuntimeEditor
       (val.is_a?(Integer) || (val.is_a?(Float) && val.finite?)) && val.abs <= MAX_SAFE_INTEGER
     end
 
+    def utf16_length(str)
+      units = 0
+      str.each_codepoint { |cp| units += cp > 0xFFFF ? 2 : 1 }
+      units
+    end
+
+    def truncate_utf16(str, max_units)
+      units = 0
+      out = "".dup.force_encoding(Encoding::UTF_8)
+      str.each_char do |ch|
+        w = ch.ord > 0xFFFF ? 2 : 1
+        break if units + w > max_units
+        out << ch
+        units += w
+      end
+      out
+    end
+
     def valid_utf8_string?(val)
       return false unless val.is_a?(String)
       if val.encoding == Encoding::UTF_8
-        val.valid_encoding? && val.length <= 500
+        val.valid_encoding? && utf16_length(val) <= 500
       elsif val.encoding == Encoding::ASCII_8BIT
         copy = val.dup.force_encoding(Encoding::UTF_8)
-        copy.valid_encoding? && copy.length <= 500
+        copy.valid_encoding? && utf16_length(copy) <= 500
       else
         utf = val.encode(Encoding::UTF_8)
-        utf.valid_encoding? && utf.length <= 500
+        utf.valid_encoding? && utf16_length(utf) <= 500
       end
     rescue Exception
       false
@@ -432,10 +460,25 @@ module ::MkxpRuntimeEditor
       end
     end
 
+    def encode_variable_string(current, new_value)
+      utf8 = normalize_text(new_value)
+      enc = current.encoding
+      if enc == Encoding::UTF_8
+        utf8
+      elsif enc == Encoding::ASCII_8BIT
+        utf8.dup.force_encoding(Encoding::ASCII_8BIT)
+      else
+        utf8.encode(enc)
+      end
+    rescue Exception
+      raise EditorError.new("RPG_GAME_EDITOR_INVALID")
+    end
+
     def make_label(text, fallback, max_len = 160)
       trimmed = safe_utf8(text.to_s).strip
       out = trimmed.empty? ? fallback : trimmed
-      out[0, max_len]
+      truncated = truncate_utf16(out, max_len)
+      truncated.empty? ? truncate_utf16(fallback.to_s, max_len) : truncated
     end
 
     def entry_hash(id, label, value, min = nil, max = nil, step = nil)
@@ -492,6 +535,7 @@ module ::MkxpRuntimeEditor
     end
 
     def party_groups(category)
+      return [] unless editor_ready?
       members = party_members(all: false)
       return [] unless members
       seen = {}
@@ -520,7 +564,7 @@ module ::MkxpRuntimeEditor
       query = body["query"]
       offset = body["offset"]
       limit = body["limit"]
-      unless query.is_a?(String) && query.length <= 80 &&
+      unless query.is_a?(String) && utf16_length(query) <= 80 &&
              offset.is_a?(Integer) && offset >= 0 &&
              limit.is_a?(Integer) && limit >= 1 && limit <= 40
         raise EditorError.new("RPG_GAME_EDITOR_INVALID")
@@ -600,10 +644,10 @@ module ::MkxpRuntimeEditor
         end
       else
         arity = party.method(:gain_item).arity
-        if arity == 2
-          party.gain_item(item, delta)
-        else
+        if arity >= 3 || arity <= -3 || arity == -1
           party.gain_item(item, delta, false)
+        else
+          party.gain_item(item, delta)
         end
       end
     end
@@ -616,7 +660,7 @@ module ::MkxpRuntimeEditor
       unnamed = []
       (1...source.length).each do |idx|
         item = source[idx]
-        next unless item && item.respond_to?(:id) && item.id.is_a?(Integer) && item.id > 0
+        next unless item && item.respond_to?(:id) && item.id == idx
         raw_name = item.respond_to?(:name) ? safe_utf8(item.name.to_s).strip : ""
         label = raw_name.empty? ? "#{fallback} #{item.id}" : raw_name
         row = entry_hash(item.id.to_s, label, item_count(category, item), 0, item_max(item))
@@ -756,11 +800,32 @@ module ::MkxpRuntimeEditor
       named + unnamed
     end
 
+    def path_ancestor_frozen?(root_val, steps)
+      val = root_val
+      return true if val.frozen?
+      steps.each do |kind, key|
+        if kind == :array
+          return true unless val.instance_of?(Array) && key.is_a?(Integer) && key >= 0 && key < val.length
+          val = val[key]
+        elsif kind == :hash
+          return true unless val.instance_of?(Hash) && val.key?(key)
+          val = val[key]
+        else
+          return true
+        end
+        return true if val.frozen?
+      end
+      false
+    end
+
     def hash_key_info(key)
       if key.is_a?(String)
-        return [nil, false] unless valid_utf8_string?(key)
-        norm = normalize_text(key)
-        [norm.empty? ? '""' : norm, true]
+        if valid_utf8_string?(key)
+          norm = normalize_text(key)
+          [norm.empty? ? '""' : norm, true]
+        else
+          [make_label(safe_utf8(key), '""', 160), false]
+        end
       elsif key.is_a?(Symbol)
         [":#{safe_utf8(key.to_s)}", true]
       elsif safe_int?(key)
@@ -774,9 +839,10 @@ module ::MkxpRuntimeEditor
       scope_id = category.sub(/\Avariables:/, "")
       parent = path_for_var(scope_id)
       raise EditorError.new("RPG_GAME_EDITOR_INVALID") if parent[:steps].length >= MAX_VAR_DEPTH
-      container = read_var_path($game_variables[parent[:root]], parent[:steps])
+      root_val = $game_variables[parent[:root]]
+      container = read_var_path(root_val, parent[:steps])
       raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless collection?(container)
-      frozen = container.frozen?
+      frozen = path_ancestor_frozen?(root_val, parent[:steps])
       rows = []
       if container.instance_of?(Array)
         indices = (0...container.length).select do |idx|
@@ -793,17 +859,21 @@ module ::MkxpRuntimeEditor
         { "entries" => page["entries"], "nextOffset" => next_off < indices.length ? next_off : nil }
       else
         entries = []
-        container.each_key do |k|
+        container.each_key.with_index do |k, raw_idx|
           lbl, supported_key = hash_key_info(k)
-          next unless lbl
-          key_text = k.is_a?(String) ? normalize_text(k) : k.to_s
+          key_text = k.is_a?(String) ? safe_utf8(k) : k.to_s
           next unless query.empty? || lbl.downcase.include?(query) || safe_utf8(key_text).downcase.include?(query)
-          entries << [k, lbl, supported_key]
+          entries << [k, lbl, supported_key, raw_idx]
         end
-        entries[offset, limit].to_a.each do |k, lbl, supported_key|
-          steps = parent[:steps] + [[:hash, k]]
-          id = register_var_path(parent[:root], steps, category, lbl)
-          rows << describe_variable(id, lbl, container[k], steps.length, read_only: frozen, unsupported_key: !supported_key)
+        entries[offset, limit].to_a.each do |k, lbl, supported_key, raw_idx|
+          if supported_key
+            steps = parent[:steps] + [[:hash, k]]
+            id = register_var_path(parent[:root], steps, category, lbl)
+            rows << describe_variable(id, lbl, container[k], steps.length, read_only: frozen)
+          else
+            id = "#{parent[:root]}:u#{raw_idx}"
+            rows << describe_variable(id, lbl, container[k], parent[:steps].length + 1, read_only: true, unsupported_key: true)
+          end
         end
         page = page_items(rows, 0, limit, "entries")
         next_off = offset + page["entries"].length
@@ -818,7 +888,8 @@ module ::MkxpRuntimeEditor
       root_val = $game_variables[path[:root]]
       current = read_var_path(root_val, path[:steps])
       raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless valid_variable_write?(current, value)
-      replacement = replace_var_path(root_val, path[:steps], value)
+      write_val = current.is_a?(String) ? encode_variable_string(current, value) : value
+      replacement = replace_var_path(root_val, path[:steps], write_val)
       $game_variables[path[:root]] = replacement
       mark_map_refresh
       actual = read_var_path($game_variables[path[:root]], path[:steps])
@@ -869,12 +940,13 @@ module ::MkxpRuntimeEditor
       if @rgss_ver == 1
         maxhp = actor.respond_to?(:maxhp) && safe_int?(actor.maxhp) ? [actor.maxhp, 0].max : 9999
         maxsp = actor.respond_to?(:maxsp) && safe_int?(actor.maxsp) ? [actor.maxsp, 0].max : 9999
+        maxhp_lim = actor.respond_to?(:maxhp_limit) && safe_int?(actor.maxhp_limit) ? [actor.maxhp_limit, 1].max : 9_999
         [
           ["hp", "生命", :hp, :hp=, 0, maxhp],
           ["sp", "魔法", :sp, :sp=, 0, maxsp],
           ["level", "等级", :level, :level=, 1, actor_max_level(actor, actor_id)],
           ["exp", "经验", :exp, :exp=, 0, 9_999_999],
-          ["maxhp", "最大生命", :maxhp, :maxhp=, 1, 999_999],
+          ["maxhp", "最大生命", :maxhp, :maxhp=, 1, maxhp_lim],
           ["maxsp", "最大魔法", :maxsp, :maxsp=, 0, 9_999],
           ["str", "力量", :str, :str=, 1, 999],
           ["dex", "灵巧", :dex, :dex=, 1, 999],
@@ -927,11 +999,14 @@ module ::MkxpRuntimeEditor
     end
 
     def read_actor_field(actor, getter)
-      if getter.is_a?(Array) && getter[0] == :param
-        actor.param(getter[1])
-      else
-        actor.public_send(getter)
-      end
+      val =
+        if getter.is_a?(Array) && getter[0] == :param
+          actor.param(getter[1])
+        else
+          actor.public_send(getter)
+        end
+      val = val.to_i if val.is_a?(Float) && val.finite?
+      val
     end
 
     def write_actor_field(actor, setter, value)
@@ -959,7 +1034,11 @@ module ::MkxpRuntimeEditor
         actor_fields_for(actor, id).each do |key, field_label, getter, _setter, min_val, max_val|
           val = read_actor_field(actor, getter)
           display = selected_actor_id.nil? ? "#{name} · #{field_label}" : field_label
-          rows << entry_hash("#{id}:#{key}", display, val, min_val, [max_val, min_val].max)
+          upper = [max_val, min_val].max
+          if safe_int?(val) && !%w[hp sp mp tp level].include?(key) && val > upper
+            upper = val
+          end
+          rows << entry_hash("#{id}:#{key}", display, val, min_val, upper)
         end
       end
       rows
@@ -996,7 +1075,7 @@ module ::MkxpRuntimeEditor
       rows_for_actors(source, selected_actor_id, "skills") do |actor, actor_id, actor_name, rows|
         (1...source.length).each do |idx|
           skill = source[idx]
-          next unless skill && skill.respond_to?(:id) && skill.id.is_a?(Integer) && skill.id > 0
+          next unless skill && skill.respond_to?(:id) && skill.id == idx
           sname = skill.respond_to?(:name) ? safe_utf8(skill.name.to_s).strip : ""
           next if sname.empty?
           display = selected_actor_id.nil? ? "#{actor_name} · #{sname}" : sname
@@ -1022,7 +1101,7 @@ module ::MkxpRuntimeEditor
       rows_for_actors(source, selected_actor_id, "states") do |actor, actor_id, actor_name, rows|
         (1...source.length).each do |idx|
           state = source[idx]
-          next unless state && state.respond_to?(:id) && state.id.is_a?(Integer) && state.id > 0
+          next unless state && state.respond_to?(:id) && state.id == idx
           next if death_state?(actor, state)
           sname = make_label(state.respond_to?(:name) ? state.name : "", "状态 #{state.id}", 160)
           display = selected_actor_id.nil? ? "#{actor_name} · #{sname}" : sname
@@ -1037,7 +1116,7 @@ module ::MkxpRuntimeEditor
         current_id = actor.class_id
         (1...source.length).each do |idx|
           cls = source[idx]
-          next unless cls && cls.respond_to?(:id) && cls.id.is_a?(Integer) && cls.id > 0
+          next unless cls && cls.respond_to?(:id) && cls.id == idx
           cname = make_label(cls.respond_to?(:name) ? cls.name : "", "职业 #{cls.id}", 160)
           display = selected_actor_id.nil? ? "#{actor_name} · #{cname}" : cname
           rows << entry_hash("#{actor_id}:#{cls.id}", display, cls.id == current_id)
@@ -1063,7 +1142,7 @@ module ::MkxpRuntimeEditor
       out_party = []
       (1...source.length).each do |idx|
         data = source[idx]
-        next unless data && data.respond_to?(:id) && data.id.is_a?(Integer) && data.id > 0
+        next unless data && data.respond_to?(:id) && data.id == idx
         pos = positions[data.id] || 0
         member = member_by_id[data.id]
         raw_name = member && member.respond_to?(:name) ? member.name : (data.respond_to?(:name) ? data.name : "")
@@ -1224,7 +1303,12 @@ module ::MkxpRuntimeEditor
         actor = find_party_actor(actor_id)
         raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE") unless actor
         if actor.respond_to?(:change_class)
-          actor.change_class(class_id, true)
+          arity = actor.method(:change_class).arity
+          if arity == 1
+            actor.change_class(class_id)
+          else
+            actor.change_class(class_id, true)
+          end
         elsif actor.respond_to?(:class_id=)
           actor.class_id = class_id
         else
@@ -1337,7 +1421,7 @@ module ::MkxpRuntimeEditor
         params = cmd.respond_to?(:parameters) ? cmd.parameters : nil
         next unless params.is_a?(Array) && params[0].is_a?(String)
         text = safe_utf8(params[0]).gsub(/\s+/, " ").strip
-        return "首句：#{text[0, 100]}" unless text.empty?
+        return "首句：#{truncate_utf16(text, 100)}" unless text.empty?
       end
       graphic = page.respond_to?(:graphic) ? page.graphic : nil
       has_image = !!(graphic && (
@@ -1364,6 +1448,7 @@ module ::MkxpRuntimeEditor
         ch = cond.respond_to?(:self_switch_ch) ? safe_utf8(cond.self_switch_ch.to_s) : ""
         next unless SELF_SWITCH_KEYS.include?(ch)
         page_uses << { "key" => ch, "page" => idx + 1, "summary" => page_summary(page) }
+        break if page_uses.length >= 200
       end
       {
         "id" => id,

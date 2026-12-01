@@ -588,6 +588,151 @@ puts "SINGLETON_OK"
         self.assertIn("SINGLETON_OK", result.stdout)
         self.assertNotIn("already initialized constant", result.stderr)
 
+    def test_ruby_editor_regressions_for_float_tp_utf16_encoding_frozen_and_title(self) -> None:
+        script_path = RECIPE / "game-editor.rb"
+        harness = r'''
+require "json"
+load ARGV[0]
+
+def assert_eq(actual, expected, msg = "")
+  raise "ASSERT_EQ FAILED #{msg}: expected #{expected.inspect}, got #{actual.inspect}" unless actual == expected
+end
+
+def call_editor(ver, type, body = {})
+  JSON.parse(MkxpRuntimeEditor.dispatch(JSON.generate({ "type" => type, "body" => body }), ver))
+end
+
+FakeSystem = Struct.new(:variables, :switches)
+FakeItem = Struct.new(:id, :name)
+class FakeVars; def initialize; @d = []; end; def [](i); @d[i].nil? ? 0 : @d[i]; end; def []=(i, v); @d[i] = v; end; end
+class FakeSw; def initialize; @d = []; end; def [](i); @d[i] || false; end; def []=(i, v); @d[i] = v; end; end
+class FakeMap; attr_accessor :need_refresh; def initialize(id); @id = id; end; def map_id; @id; end; end
+
+class FloatTpActor
+  attr_reader :id, :name, :hp, :mp, :tp, :level, :exp, :class_id
+  def initialize
+    @id = 1; @name = "😀" * 100
+    @hp = 50; @mp = 20; @tp = 17.85; @level = 1; @exp = 0; @class_id = 1
+  end
+  def mhp; 100; end; def mmp; 50; end; def max_tp; 100; end; def max_level; 99; end
+  def hp=(v); @hp = v; end; def mp=(v); @mp = v; end; def tp=(v); @tp = v; end
+  def change_level(v, _); @level = v; end; def change_exp(v, _); @exp = v; end
+  def param(i); i == 2 ? 1500 : 10; end
+  def add_param(i, d); end
+  def param_min(i); i == 1 ? 0 : 1; end
+  def param_max(_i); 999; end
+  def change_class(cid); @class_id = cid; end # 1-arg custom script arity
+end
+
+class TwoArgGainParty
+  attr_reader :gold
+  def initialize(actors); @actors = actors; @gold = 100; @counts = {}; end
+  def members; @actors; end
+  def all_members; @actors; end
+  def max_gold; 99_999_999; end
+  def gain_gold(n); @gold += n; end
+  def item_number(item); @counts[item.id] || 0; end
+  def gain_item(item, delta = 1); @counts[item.id] = item_number(item) + delta; end # arity == -2
+end
+
+$data_system = FakeSystem.new(["", "AsciiVar", "EmojiVar", "FrozenOuter", "BadKeys", "SjisVar"], ["", "S1"])
+$data_items = [nil, FakeItem.new(1, "Herb"), FakeItem.new(99, "MismatchedId")]
+$data_classes = [nil, FakeItem.new(1, "Hero"), FakeItem.new(2, "Sage")]
+$game_variables = FakeVars.new
+$game_switches = FakeSw.new
+$game_map = FakeMap.new(1)
+$game_party = TwoArgGainParty.new([FloatTpActor.new])
+
+# 1. Float TP (from standard VX Ace init_tp -> rand * 25) is readable & editable as integer, and limit-broken stats expand upper bound
+actor_rows = call_editor(3, "EDITOR_ENTRIES", { "category" => "actors:1", "query" => "", "offset" => 0, "limit" => 40 })
+tp_row = actor_rows["body"]["entries"].find { |e| e["id"] == "1:tp" }
+assert_eq(tp_row["valueType"], "number", "float tp must be number")
+assert_eq(tp_row["value"], 17, "float tp truncated to int")
+tp_set = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:tp", "value" => 60 })
+assert_eq(tp_set["body"]["entry"]["value"], 60, "tp updated")
+atk_row = actor_rows["body"]["entries"].find { |e| e["id"] == "1:atk" }
+assert_eq(atk_row["max"], 1500, "existing limit-broken stat expands upper bound")
+
+# 2. UTF-16 code unit alignment on labels and text variables (supplementary plane emoji)
+$game_variables[2] = "😀" * 300 # 300 chars but 600 UTF-16 code units (> 500)
+emoji_res = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables", "query" => "EmojiVar", "offset" => 0, "limit" => 40 })
+assert_eq(emoji_res["body"]["entries"][0]["valueType"], "unsupported", "600 UTF-16 units must be unsupported")
+$game_variables[2] = "😀" * 250 # 500 UTF-16 code units (exact boundary)
+emoji_ok = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables", "query" => "EmojiVar", "offset" => 0, "limit" => 40 })
+assert_eq(emoji_ok["body"]["entries"][0]["valueType"], "text", "500 UTF-16 units must be text")
+cats = call_editor(3, "EDITOR_CATEGORIES")
+actor_lbl = cats["body"]["categories"].find { |c| c["id"] == "actors" }["groups"][0]["label"]
+assert_eq(actor_lbl.encode("UTF-16LE").bytesize / 2, 160, "emoji label truncated to 160 UTF-16 units")
+
+# 3. RGSS1/2 ASCII-8BIT and Shift_JIS string variable writeback preserves encoding
+$game_variables[1] = "勇者".dup.force_encoding(Encoding::ASCII_8BIT)
+call_editor(1, "EDITOR_SET", { "category" => "variables", "id" => "1", "value" => "魔王" })
+assert_eq($game_variables[1].encoding, Encoding::ASCII_8BIT, "preserves ASCII-8BIT encoding")
+assert_eq(("名前:".dup.force_encoding(Encoding::ASCII_8BIT) + $game_variables[1]).bytesize, 13, "ASCII-8BIT concat safe")
+
+$game_variables[5] = "勇者".encode(Encoding::Windows_31J)
+call_editor(1, "EDITOR_SET", { "category" => "variables", "id" => "5", "value" => "魔王" })
+assert_eq($game_variables[5].encoding, Encoding::Windows_31J, "preserves Windows_31J encoding")
+bad_enc = call_editor(1, "EDITOR_SET", { "category" => "variables", "id" => "5", "value" => "😀" })
+assert_eq(bad_enc["type"], "ERROR", "rejects unrepresentable char for target encoding")
+assert_eq(bad_enc["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+
+# 4. Frozen outer container propagates read-only status to unfrozen nested descendants
+$game_variables[3] = { "inner" => [10, 20] }.freeze
+outer_entries = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:3", "query" => "", "offset" => 0, "limit" => 40 })
+inner_cat = outer_entries["body"]["entries"][0]["children"]
+inner_entries = call_editor(3, "EDITOR_ENTRIES", { "category" => inner_cat, "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(inner_entries["body"]["entries"][0]["valueType"], "unsupported", "frozen ancestor makes inner child unsupported")
+inner_err = call_editor(3, "EDITOR_SET", { "category" => inner_cat, "id" => inner_entries["body"]["entries"][0]["id"], "value" => 99 })
+assert_eq(inner_err["type"], "ERROR")
+
+# 5. Unsupported / oversized hash keys remain visible as unsupported and are non-writable
+$game_variables[4] = { 1.5 => 42, "a" * 600 => 77 }
+bad_entries = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:4", "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(bad_entries["body"]["entries"].length, 2, "all hash keys visible")
+assert_eq(bad_entries["body"]["entries"].map { |e| e["valueType"] }, ["unsupported", "unsupported"])
+bad_entries["body"]["entries"].each do |entry|
+  w = call_editor(3, "EDITOR_SET", { "category" => "variables:4", "id" => entry["id"], "value" => 999 })
+  assert_eq(w["type"], "ERROR", "unsupported hash key must reject set")
+  assert_eq(w["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+end
+assert_eq($game_variables[4][1.5], 42, "unsupported key untouched")
+
+# 6. Custom arity (gain_item arity -2, change_class arity 1) and DB index integrity
+items = call_editor(3, "EDITOR_ENTRIES", { "category" => "items", "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(items["body"]["entries"].map { |e| e["id"] }, ["1"], "skips mismatched DB index/id")
+item_set = call_editor(3, "EDITOR_SET", { "category" => "items", "id" => "1", "value" => 5 })
+assert_eq(item_set["body"]["entry"]["value"], 5, "handles arity -2 gain_item")
+cls_set = call_editor(3, "EDITOR_SET", { "category" => "classes:1", "id" => "1:2", "value" => true })
+assert_eq(cls_set["body"]["entry"]["value"], true, "handles 1-arg change_class")
+
+# 7. Returning to Scene_Title reports NOT_READY and empty groups even with stale $game_map.map_id > 0
+class Scene_Title; end
+module SceneManager
+  def self.scene; @scene; end
+  def self.scene=(s); @scene = s; end
+end
+SceneManager.scene = Scene_Title.new
+title_err = call_editor(3, "EDITOR_ENTRIES", { "category" => "gold", "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(title_err["type"], "ERROR", "SceneManager Scene_Title must be not ready")
+assert_eq(title_err["body"]["code"], "RPG_GAME_EDITOR_NOT_READY")
+title_cats = call_editor(3, "EDITOR_CATEGORIES")
+assert_eq(title_cats["body"]["categories"].find { |c| c["id"] == "actors" }["groups"], [], "title screen has empty actor groups")
+SceneManager.scene = Object.new
+$scene = Scene_Title.new
+xp_title_err = call_editor(1, "EDITOR_ENTRIES", { "category" => "gold", "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(xp_title_err["type"], "ERROR", "$scene Scene_Title must be not ready")
+assert_eq(xp_title_err["body"]["code"], "RPG_GAME_EDITOR_NOT_READY")
+
+puts "REGRESSIONS_OK"
+'''
+        result = subprocess.run(
+            ["ruby", "-e", harness, str(script_path)],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
+        self.assertIn("REGRESSIONS_OK", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
