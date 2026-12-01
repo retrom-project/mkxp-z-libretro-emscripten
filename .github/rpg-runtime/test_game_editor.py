@@ -538,6 +538,27 @@ puts "OK"
         self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
         self.assertIn("OK", result.stdout)
 
+    def test_ruby_script_attaches_to_top_level_object_from_singleton_scope(self) -> None:
+        script_path = RECIPE / "game-editor.rb"
+        harness = r'''
+src = File.binread(ARGV[0])
+holder = Object.new
+holder.singleton_class.class_eval do
+  eval(src)
+end
+raise "expected top-level ::MkxpRuntimeEditor" unless Object.const_defined?(:MkxpRuntimeEditor)
+raw = Object.const_get(:MkxpRuntimeEditor).dispatch('{"type":"EDITOR_CATEGORIES","body":{}}', 3)
+raise "unexpected reply: #{raw}" unless raw.include?('"EDITOR_CATEGORIES_RESULT"')
+puts "SINGLETON_OK"
+'''
+        result = subprocess.run(
+            ["ruby", "-w", "-e", harness, str(script_path)],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
+        self.assertIn("SINGLETON_OK", result.stdout)
+        self.assertNotIn("already initialized constant", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

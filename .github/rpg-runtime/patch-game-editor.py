@@ -147,7 +147,7 @@ def patch_binding_util_cpp(source: str, script_bytes: bytes) -> str:
         "#endif // MKXPZ_HAVE_SYNTAX_TRANSFORM_PATCHES\n"
         '                SANDBOX_AWAIT_S(1, rb_intern, "MkxpRuntimeEditor");\n'
         "                SANDBOX_AWAIT_S(0, rb_const_defined, sb()->rb_cObject(), SANDBOX_SLOT(1));\n"
-        "                if (!SANDBOX_VALUE_TO_BOOL(SANDBOX_SLOT(0))) {\n"
+        "                if (SANDBOX_SLOT(0) == 0) {\n"
         "                    SANDBOX_AWAIT(rb_eval_string, (const char *)mkxp_game_editor_ruby_bytes);\n"
         "                }\n"
         "                SANDBOX_AWAIT_S(0, rb_const_get, sb()->rb_cObject(), SANDBOX_SLOT(1));\n"
@@ -166,11 +166,12 @@ def patch_binding_util_cpp(source: str, script_bytes: bytes) -> str:
         "\n"
         "static VALUE run_editor_rescue(VALUE arg, VALUE exception) {\n"
         "    struct coro : boost::asio::coroutine {\n"
-        "        typedef decl_slots<VALUE> slots;\n"
+        "        typedef decl_slots<VALUE, wasm_ptr_t> slots;\n"
         "\n"
         "        VALUE operator()(VALUE exception) {\n"
         "            BOOST_ASIO_CORO_REENTER (this) {\n"
-        '                LOG_PRINT(RETRO_LOG_WARN, "[mkxp-z editor] rescued internal error\\n");\n'
+        "                SANDBOX_AWAIT_S(1, rb_obj_classname, exception);\n"
+        '                LOG_PRINTF(RETRO_LOG_WARN, "[mkxp-z editor] rescued internal error (%s)\\n", (const char *)sb()->str(SANDBOX_SLOT(1)));\n'
         '                SANDBOX_AWAIT_S(0, rb_utf8_str_new_cstr, "{\\"type\\":\\"ERROR\\",\\"body\\":{\\"code\\":\\"RPG_GAME_EDITOR_UNAVAILABLE\\"}}");\n'
         "            }\n"
         "            return SANDBOX_SLOT(0);\n"

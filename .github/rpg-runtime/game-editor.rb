@@ -1,6 +1,6 @@
 # encoding: utf-8
 # Host-independent RGSS1/2/3 live game editor executed inside the mkxp-z sandbox.
-module MkxpRuntimeEditor
+module ::MkxpRuntimeEditor
   MAX_SAFE_INTEGER = 9_007_199_254_740_991
   MAX_PAGE_BYTES = 48 * 1024
   MAX_VAR_DEPTH = 16
@@ -315,7 +315,12 @@ module MkxpRuntimeEditor
       Json.dump({ "type" => res_type, "body" => res_body })
     rescue EditorError => e
       Json.dump({ "type" => "ERROR", "body" => { "code" => e.code } })
-    rescue Exception
+    rescue Exception => e
+      begin
+        $stderr.puts("[mkxp-z editor] #{e.class}: #{e.message}")
+      rescue Exception
+        nil
+      end
       Json.dump({ "type" => "ERROR", "body" => { "code" => "RPG_GAME_EDITOR_UNAVAILABLE" } })
     end
 
