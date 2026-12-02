@@ -1149,14 +1149,20 @@ def call_editor(ver, type, body = {})
   JSON.parse(MkxpRuntimeEditor.dispatch(JSON.generate({ "type" => type, "body" => body }), ver))
 end
 
-# Instrument describe_variable and page_summary call counts without altering behavior
+# Instrument describe_variable, hash_key_info, and page_summary call counts without altering behavior
 $describe_var_calls = 0
+$hash_key_info_calls = 0
 $page_summary_calls = 0
 MkxpRuntimeEditor.singleton_class.class_eval do
   alias_method :__orig_describe_variable, :describe_variable
   def describe_variable(*args, **kwargs)
     $describe_var_calls += 1
     __orig_describe_variable(*args, **kwargs)
+  end
+  alias_method :__orig_hash_key_info, :hash_key_info
+  def hash_key_info(key)
+    $hash_key_info_calls += 1
+    __orig_hash_key_info(key)
   end
   alias_method :__orig_page_summary, :page_summary
   def page_summary(page)
@@ -1502,17 +1508,34 @@ loop do
 end
 assert_eq(seen_arr, (0...40).map { |i| "[#{i}]" }, "byte-truncated array pagination complete with no duplicates or omissions")
 
-# Hash with 2,000 entries: requesting offset=50, limit=3 only describes 3 values (not 2,000)
+# Hash with 2,000 entries: requesting offset=50, limit=3 only describes & classifies 3 keys/values (not 2,000 or 54)
 big_hash = {}
 (1..2000).each { |i| big_hash["h#{i}"] = i }
 $game_variables.raw_set(9, big_hash)
 $describe_var_calls = 0
+$hash_key_info_calls = 0
 paths_before = var_path_count
 bh_page = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:9", "query" => "", "offset" => 50, "limit" => 3 })
 assert_eq(bh_page["body"]["entries"].map { |e| e["label"] }, %w[h51 h52 h53])
 assert_eq(bh_page["body"]["nextOffset"], 53)
 assert_eq($describe_var_calls, 3, "2000-entry hash limit=3 must describe only 3 items, got #{$describe_var_calls}")
+assert_eq($hash_key_info_calls, 3, "unfiltered hash must classify only delivered keys, got #{$hash_key_info_calls}")
 assert_eq(var_path_count - paths_before, 3, "2000-entry hash limit=3 must register only 3 paths")
+
+# Maps with 1,000 entries: unfiltered offset=500, limit=1 reads only currentMapName + target map name
+class CountingMapInfo
+  attr_reader :name_reads
+  def initialize(n); @n = n; @name_reads = 0; end
+  def name; @name_reads += 1; @n; end
+end
+old_mapinfos = $data_mapinfos
+$data_mapinfos = {}
+(1..1000).each { |i| $data_mapinfos[i] = CountingMapInfo.new("Map #{i}") }
+m_page = call_editor(3, "EDITOR_SELF_SWITCH_MAPS", { "query" => "", "offset" => 500, "limit" => 1 })
+assert_eq(m_page["body"]["maps"].map { |m| m["id"] }, [501])
+assert_eq(m_page["body"]["nextOffset"], 501)
+assert_eq($data_mapinfos.values.sum(&:name_reads), 2, "unfiltered map pagination must read only currentMapName + target map")
+$data_mapinfos = old_mapinfos
 
 # Array search + pagination (matches indices containing "5" in 0...30 -> [5, 15, 25])
 $game_variables.raw_set(10, (0...30).to_a)

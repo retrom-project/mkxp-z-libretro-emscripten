@@ -744,9 +744,16 @@ module ::MkxpRuntimeEditor
       unless pager.done?
         unnamed.each do |item|
           id_s = item.id.to_s
-          label = make_label("#{fallback} #{item.id}", id_s, 160)
-          next unless query.empty? || id_s.include?(query) || label.downcase.include?(query)
-          break unless pager.consider { entry_hash(id_s, label, item_count(category, item), 0, item_max(item)) }
+          if query.empty?
+            break unless pager.consider do
+              label = make_label("#{fallback} #{item.id}", id_s, 160)
+              entry_hash(id_s, label, item_count(category, item), 0, item_max(item))
+            end
+          else
+            label = make_label("#{fallback} #{item.id}", id_s, 160)
+            next unless id_s.include?(query) || label.downcase.include?(query)
+            break unless pager.consider { entry_hash(id_s, label, item_count(category, item), 0, item_max(item)) }
+          end
         end
       end
       pager.result("entries")
@@ -922,9 +929,16 @@ module ::MkxpRuntimeEditor
       unless pager.done?
         unnamed.each do |id|
           id_s = id.to_s
-          label = make_label("变量 #{id}", id_s, 160)
-          next unless query.empty? || id_s.include?(query) || label.downcase.include?(query)
-          break unless pager.consider { describe_variable(id_s, label, $game_variables[id], 0) }
+          if query.empty?
+            break unless pager.consider do
+              label = make_label("变量 #{id}", id_s, 160)
+              describe_variable(id_s, label, $game_variables[id], 0)
+            end
+          else
+            label = make_label("变量 #{id}", id_s, 160)
+            next unless id_s.include?(query) || label.downcase.include?(query)
+            break unless pager.consider { describe_variable(id_s, label, $game_variables[id], 0) }
+          end
         end
       end
       pager.result("entries")
@@ -1013,20 +1027,36 @@ module ::MkxpRuntimeEditor
         pager = PageCollector.new(offset, limit)
         raw_idx = 0
         container.each do |k, v|
-          lbl, search_text, supported_key = hash_key_info(k)
-          display_lbl = supported_key ? make_label(lbl, '""', 160) : UNSUPPORTED_HASH_KEY_LABEL
-          if query.empty? || display_lbl.downcase.include?(query) || search_text.downcase.include?(query)
+          if query.empty?
             ok = pager.consider do
+              lbl, _search_text, supported_key = hash_key_info(k)
               if supported_key
+                display_lbl = make_label(lbl, '""', 160)
                 steps = parent[:steps] + [[:hash, k]]
                 id, commit = preview_var_path(parent[:root], steps, category, display_lbl)
                 [describe_variable(id, display_lbl, v, steps.length, read_only: frozen), commit]
               else
                 id = "#{parent[:root]}:u#{raw_idx}"
-                describe_variable(id, display_lbl, nil, parent[:steps].length + 1, read_only: true, unsupported_key: true)
+                describe_variable(id, UNSUPPORTED_HASH_KEY_LABEL, nil, parent[:steps].length + 1, read_only: true, unsupported_key: true)
               end
             end
             break unless ok
+          else
+            lbl, search_text, supported_key = hash_key_info(k)
+            display_lbl = supported_key ? make_label(lbl, '""', 160) : UNSUPPORTED_HASH_KEY_LABEL
+            if display_lbl.downcase.include?(query) || search_text.downcase.include?(query)
+              ok = pager.consider do
+                if supported_key
+                  steps = parent[:steps] + [[:hash, k]]
+                  id, commit = preview_var_path(parent[:root], steps, category, display_lbl)
+                  [describe_variable(id, display_lbl, v, steps.length, read_only: frozen), commit]
+                else
+                  id = "#{parent[:root]}:u#{raw_idx}"
+                  describe_variable(id, UNSUPPORTED_HASH_KEY_LABEL, nil, parent[:steps].length + 1, read_only: true, unsupported_key: true)
+                end
+              end
+              break unless ok
+            end
           end
           raw_idx += 1
         end
@@ -1083,9 +1113,16 @@ module ::MkxpRuntimeEditor
       unless pager.done?
         unnamed.each do |id|
           id_s = id.to_s
-          label = make_label("开关 #{id}", id_s, 160)
-          next unless query.empty? || id_s.include?(query) || label.downcase.include?(query)
-          break unless pager.consider { entry_hash(id_s, label, !!$game_switches[id]) }
+          if query.empty?
+            break unless pager.consider do
+              label = make_label("开关 #{id}", id_s, 160)
+              entry_hash(id_s, label, !!$game_switches[id])
+            end
+          else
+            label = make_label("开关 #{id}", id_s, 160)
+            next unless id_s.include?(query) || label.downcase.include?(query)
+            break unless pager.consider { entry_hash(id_s, label, !!$game_switches[id]) }
+          end
         end
       end
       pager.result("entries")
@@ -1328,9 +1365,16 @@ module ::MkxpRuntimeEditor
         actor_field_descriptors(actor).each do |desc|
           key, field_label = desc[0], desc[1]
           id_s = "#{id}:#{key}"
-          display = make_label(selected_actor_id.nil? ? "#{name} · #{field_label}" : field_label, id_s, 160)
-          next unless query.empty? || id_s.downcase.include?(query) || display.downcase.include?(query)
-          break unless pager.consider { build_actor_field_row(actor, id, display, desc) }
+          if query.empty?
+            break unless pager.consider do
+              display = make_label(selected_actor_id.nil? ? "#{name} · #{field_label}" : field_label, id_s, 160)
+              build_actor_field_row(actor, id, display, desc)
+            end
+          else
+            display = make_label(selected_actor_id.nil? ? "#{name} · #{field_label}" : field_label, id_s, 160)
+            next unless id_s.downcase.include?(query) || display.downcase.include?(query)
+            break unless pager.consider { build_actor_field_row(actor, id, display, desc) }
+          end
         end
         break if pager.done?
       end
@@ -1437,11 +1481,19 @@ module ::MkxpRuntimeEditor
           state = source[idx]
           next unless state && state.respond_to?(:id) && state.id == idx
           next if death_state?(actor, state)
-          sname = make_label(state.respond_to?(:name) ? state.name : "", "状态 #{state.id}", 160)
           id_s = "#{actor_id}:#{state.id}"
-          display = make_label(selected_actor_id.nil? ? "#{actor_name} · #{sname}" : sname, id_s, 160)
-          next unless query.empty? || id_s.include?(query) || display.downcase.include?(query)
-          break unless pager.consider { entry_hash(id_s, display, !!actor.state?(state.id)) }
+          if query.empty?
+            break unless pager.consider do
+              sname = make_label(state.respond_to?(:name) ? state.name : "", "状态 #{state.id}", 160)
+              display = make_label(selected_actor_id.nil? ? "#{actor_name} · #{sname}" : sname, id_s, 160)
+              entry_hash(id_s, display, !!actor.state?(state.id))
+            end
+          else
+            sname = make_label(state.respond_to?(:name) ? state.name : "", "状态 #{state.id}", 160)
+            display = make_label(selected_actor_id.nil? ? "#{actor_name} · #{sname}" : sname, id_s, 160)
+            next unless id_s.include?(query) || display.downcase.include?(query)
+            break unless pager.consider { entry_hash(id_s, display, !!actor.state?(state.id)) }
+          end
         end
         break if pager.done?
       end
@@ -1477,16 +1529,28 @@ module ::MkxpRuntimeEditor
         (1...source.length).each do |idx|
           cls = source[idx]
           next unless cls && cls.respond_to?(:id) && cls.id == idx
-          cname = make_label(cls.respond_to?(:name) ? cls.name : "", "职业 #{cls.id}", 160)
           id_s = "#{actor_id}:#{cls.id}"
-          display = make_label(selected_actor_id.nil? ? "#{actor_name} · #{cname}" : cname, id_s, 160)
-          next unless query.empty? || id_s.include?(query) || display.downcase.include?(query)
-          break unless pager.consider do
-            unless current_id_loaded
-              current_id = actor.class_id
-              current_id_loaded = true
+          if query.empty?
+            break unless pager.consider do
+              cname = make_label(cls.respond_to?(:name) ? cls.name : "", "职业 #{cls.id}", 160)
+              display = make_label(selected_actor_id.nil? ? "#{actor_name} · #{cname}" : cname, id_s, 160)
+              unless current_id_loaded
+                current_id = actor.class_id
+                current_id_loaded = true
+              end
+              entry_hash(id_s, display, cls.id == current_id)
             end
-            entry_hash(id_s, display, cls.id == current_id)
+          else
+            cname = make_label(cls.respond_to?(:name) ? cls.name : "", "职业 #{cls.id}", 160)
+            display = make_label(selected_actor_id.nil? ? "#{actor_name} · #{cname}" : cname, id_s, 160)
+            next unless id_s.include?(query) || display.downcase.include?(query)
+            break unless pager.consider do
+              unless current_id_loaded
+                current_id = actor.class_id
+                current_id_loaded = true
+              end
+              entry_hash(id_s, display, cls.id == current_id)
+            end
           end
         end
         break if pager.done?
@@ -1532,10 +1596,18 @@ module ::MkxpRuntimeEditor
       pager = PageCollector.new(offset, limit)
       ordered_in_party.each do |data, member, pos|
         id_s = data.id.to_s
-        raw_name = member.respond_to?(:name) ? member.name : (data.respond_to?(:name) ? data.name : "")
-        label = make_label(raw_name, "角色 #{data.id}", 160)
-        next unless query.empty? || id_s.include?(query) || label.downcase.include?(query)
-        break unless pager.consider { entry_hash(id_s, label, pos, 0, members.length) }
+        if query.empty?
+          break unless pager.consider do
+            raw_name = member.respond_to?(:name) ? member.name : (data.respond_to?(:name) ? data.name : "")
+            label = make_label(raw_name, "角色 #{data.id}", 160)
+            entry_hash(id_s, label, pos, 0, members.length)
+          end
+        else
+          raw_name = member.respond_to?(:name) ? member.name : (data.respond_to?(:name) ? data.name : "")
+          label = make_label(raw_name, "角色 #{data.id}", 160)
+          next unless id_s.include?(query) || label.downcase.include?(query)
+          break unless pager.consider { entry_hash(id_s, label, pos, 0, members.length) }
+        end
       end
       unless pager.done?
         (1...source.length).each do |idx|
@@ -1543,10 +1615,18 @@ module ::MkxpRuntimeEditor
           data = source[idx]
           next unless data && data.respond_to?(:id) && data.id == idx
           id_s = data.id.to_s
-          raw_name = data.respond_to?(:name) ? data.name : ""
-          label = make_label(raw_name, "角色 #{data.id}", 160)
-          next unless query.empty? || id_s.include?(query) || label.downcase.include?(query)
-          break unless pager.consider { entry_hash(id_s, label, 0, 0, members.length + 1) }
+          if query.empty?
+            break unless pager.consider do
+              raw_name = data.respond_to?(:name) ? data.name : ""
+              label = make_label(raw_name, "角色 #{data.id}", 160)
+              entry_hash(id_s, label, 0, 0, members.length + 1)
+            end
+          else
+            raw_name = data.respond_to?(:name) ? data.name : ""
+            label = make_label(raw_name, "角色 #{data.id}", 160)
+            next unless id_s.include?(query) || label.downcase.include?(query)
+            break unless pager.consider { entry_hash(id_s, label, 0, 0, members.length + 1) }
+          end
         end
       end
       pager.result("entries")
@@ -1809,9 +1889,13 @@ module ::MkxpRuntimeEditor
       sorted_ids = infos.keys.select { |k| ::Integer === k && k > 0 && infos[k] }.sort
       pager = PageCollector.new(offset, limit)
       sorted_ids.each do |mid|
-        label = map_label(mid, infos[mid])
-        next unless query.empty? || label.downcase.include?(query) || mid.to_s.include?(query)
-        break unless pager.consider { { "id" => mid, "label" => label } }
+        if query.empty?
+          break unless pager.consider { { "id" => mid, "label" => map_label(mid, infos[mid]) } }
+        else
+          label = map_label(mid, infos[mid])
+          next unless label.downcase.include?(query) || mid.to_s.include?(query)
+          break unless pager.consider { { "id" => mid, "label" => label } }
+        end
       end
       page = pager.result("maps")
       {
