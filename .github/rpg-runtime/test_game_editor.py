@@ -1019,6 +1019,424 @@ puts "CUSTOM_OBJECTS_OK"
         self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
         self.assertIn("CUSTOM_OBJECTS_OK", result.stdout)
 
+    def test_ruby_editor_lazy_pagination_and_direct_writes(self) -> None:
+        script_path = RECIPE / "game-editor.rb"
+        harness = r'''
+require "json"
+load ARGV[0]
+
+def assert_eq(actual, expected, msg = "")
+  raise "ASSERT_EQ FAILED #{msg}: expected #{expected.inspect}, got #{actual.inspect}" unless actual == expected
+end
+
+def assert_true(cond, msg = "")
+  raise "ASSERT_TRUE FAILED #{msg}" unless cond
+end
+
+def call_editor(ver, type, body = {})
+  JSON.parse(MkxpRuntimeEditor.dispatch(JSON.generate({ "type" => type, "body" => body }), ver))
+end
+
+# Instrument describe_variable and page_summary call counts without altering behavior
+$describe_var_calls = 0
+$page_summary_calls = 0
+MkxpRuntimeEditor.singleton_class.class_eval do
+  alias_method :__orig_describe_variable, :describe_variable
+  def describe_variable(*args, **kwargs)
+    $describe_var_calls += 1
+    __orig_describe_variable(*args, **kwargs)
+  end
+  alias_method :__orig_page_summary, :page_summary
+  def page_summary(page)
+    $page_summary_calls += 1
+    __orig_page_summary(page)
+  end
+end
+
+def var_path_count
+  MkxpRuntimeEditor.instance_variable_get(:@var_paths).size
+end
+
+FakeSystem = Struct.new(:variables, :switches)
+FakeData = Struct.new(:id, :name)
+FakeMapInfo = Struct.new(:name)
+FakeCond = Struct.new(:self_switch_valid, :self_switch_ch)
+FakeGraphic = Struct.new(:tile_id, :character_name)
+FakeCmd = Struct.new(:code, :parameters)
+FakeEvent = Struct.new(:id, :name, :x, :y, :pages)
+FakeMap = Struct.new(:events)
+
+class CountingPage
+  attr_reader :condition, :graphic, :list_reads
+  def initialize(condition, graphic, list)
+    @condition = condition
+    @graphic = graphic
+    @list = list
+    @list_reads = 0
+  end
+  def list
+    @list_reads += 1
+    @list
+  end
+  def reset_reads!; @list_reads = 0; end
+end
+
+class CountingSwitches
+  attr_reader :reads
+  def initialize; @d = []; @reads = 0; end
+  def reset!; @reads = 0; end
+  def [](i); @reads += 1; @d[i] || false; end
+  def []=(i, v); @d[i] = v; end
+end
+
+class CountingVariables
+  attr_reader :reads
+  def initialize; @d = []; @reads = 0; end
+  def reset!; @reads = 0; end
+  def [](i); @reads += 1; @d[i].nil? ? 0 : @d[i]; end
+  def []=(i, v); @d[i] = v; end
+  def raw_set(i, v); @d[i] = v; end
+end
+
+class CountingSelfSwitches
+  attr_reader :reads
+  def initialize; @d = {}; @reads = 0; end
+  def reset!; @reads = 0; end
+  def [](k); @reads += 1; @d[k] == true; end
+  def []=(k, v); @d[k] = v; end
+end
+
+class CountingActor
+  attr_reader :id, :name, :skill_reads, :state_reads, :class_id
+  def initialize(id, name)
+    @id = id; @name = name; @class_id = 1
+    @skills = {}; @states = {}
+    @skill_reads = 0; @state_reads = 0
+  end
+  def reset!; @skill_reads = 0; @state_reads = 0; end
+  def skill_learn?(skill); @skill_reads += 1; !!@skills[skill.id]; end
+  def learn_skill(id); @skills[id] = true; end
+  def forget_skill(id); @skills.delete(id); end
+  def state?(id); @state_reads += 1; !!@states[id]; end
+  def add_state(id); @states[id] = true; end
+  def remove_state(id); @states.delete(id); end
+  def death_state_id; 1; end
+  def change_class(cid, _keep = true); @class_id = cid; end
+end
+
+class CountingParty
+  attr_reader :gold, :item_reads, :item_max_reads
+  def initialize(actors)
+    @actors = actors; @gold = 100; @counts = {}
+    @item_reads = 0; @item_max_reads = 0
+  end
+  def reset!; @item_reads = 0; @item_max_reads = 0; end
+  def members; @actors; end
+  def all_members; @actors; end
+  def max_gold; 9999999; end
+  def gain_gold(n); @gold += n; end
+  def item_number(item); @item_reads += 1; @counts[item.id] || 0; end
+  def max_item_number(_item); @item_max_reads += 1; 99; end
+  def gain_item(item, delta, _inc = false); @counts[item.id] = (@counts[item.id] || 0) + delta; end
+end
+
+class FakeGameMap
+  attr_accessor :need_refresh
+  def initialize(map_id, map); @map_id = map_id; @map = map; @need_refresh = false; end
+  def map_id; @map_id; end
+end
+
+# 1. 5,000 switches: reading 1 row must only read O(page) switches; editing 1 switch must not scan all 5,000
+sw_names = [""] + (1..5000).map { |i| i <= 10 ? "NamedSw #{i}" : "" }
+var_names = [""] + (1..5000).map { |i| i <= 5 ? "NamedVar #{i}" : "" }
+$data_system = FakeSystem.new(var_names, sw_names)
+$data_items = [nil] + (1..2000).map { |i| FakeData.new(i, i <= 5 ? "Item #{i}" : "") }
+$data_weapons = [nil, FakeData.new(1, "Sword")]
+$data_armors = [nil, FakeData.new(1, "Shield")]
+$data_skills = [nil] + (1..1000).map { |i| FakeData.new(i, "Skill #{i}") }
+$data_states = [nil] + (1..500).map { |i| FakeData.new(i, "State #{i}") }
+$data_classes = [nil] + (1..200).map { |i| FakeData.new(i, "Class #{i}") }
+$data_actors = [nil, FakeData.new(1, "Hero")]
+
+actor1 = CountingActor.new(1, "Hero")
+$game_actors = [nil, actor1]
+$game_party = CountingParty.new([actor1])
+$game_switches = CountingSwitches.new
+$game_variables = CountingVariables.new
+$game_self_switches = CountingSelfSwitches.new
+
+ev_pages = {}
+events_hash = {}
+(1..200).each do |i|
+  p = CountingPage.new(FakeCond.new(true, "A"), FakeGraphic.new(0, ""), [FakeCmd.new(401, ["Event #{i} text"])])
+  ev_pages[i] = p
+  events_hash[i] = FakeEvent.new(i, i == 150 ? "TargetGate" : "Door #{i}", i, 1, [p])
+end
+$data_mapinfos = { 1 => FakeMapInfo.new("Hall") }
+$game_map = FakeGameMap.new(1, FakeMap.new(events_hash))
+
+$game_switches.reset!
+sw_p1 = call_editor(3, "EDITOR_ENTRIES", { "category" => "switches", "query" => "", "offset" => 0, "limit" => 1 })
+assert_eq(sw_p1["body"]["entries"].map { |e| e["id"] }, ["1"])
+assert_eq(sw_p1["body"]["nextOffset"], 1)
+assert_true($game_switches.reads <= 2, "5000 switches limit=1 should read <=2 switches, got #{$game_switches.reads}")
+
+$game_switches.reset!
+sw_mid = call_editor(3, "EDITOR_ENTRIES", { "category" => "switches", "query" => "", "offset" => 2500, "limit" => 1 })
+assert_eq(sw_mid["body"]["entries"].length, 1)
+assert_eq(sw_mid["body"]["nextOffset"], 2501)
+assert_true($game_switches.reads <= 2, "5000 switches offset=2500 limit=1 should read <=2 switches, got #{$game_switches.reads}")
+
+$game_switches.reset!
+sw_set = call_editor(3, "EDITOR_SET", { "category" => "switches", "id" => "42", "value" => true })
+assert_eq(sw_set["body"]["entry"]["value"], true)
+assert_true($game_switches.reads <= 3, "set switch must read only target switch, got #{$game_switches.reads}")
+
+# 2. 5,000 root variables + items + skills + states lazy reads & direct set
+$game_variables.reset!
+v_p1 = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables", "query" => "", "offset" => 0, "limit" => 1 })
+assert_eq(v_p1["body"]["entries"].map { |e| e["id"] }, ["1"])
+assert_true($game_variables.reads <= 2, "5000 vars limit=1 should read <=2 vars, got #{$game_variables.reads}")
+
+$game_party.reset!
+it_p1 = call_editor(3, "EDITOR_ENTRIES", { "category" => "items", "query" => "", "offset" => 0, "limit" => 2 })
+assert_eq(it_p1["body"]["entries"].length, 2)
+assert_true($game_party.item_reads <= 3, "2000 items limit=2 should read <=3 item counts, got #{$game_party.item_reads}")
+$game_party.reset!
+it_set = call_editor(3, "EDITOR_SET", { "category" => "items", "id" => "777", "value" => 5 })
+assert_eq(it_set["body"]["entry"]["value"], 5)
+assert_true($game_party.item_reads <= 4, "set item should only read target item, got #{$game_party.item_reads}")
+
+actor1.reset!
+sk_p1 = call_editor(3, "EDITOR_ENTRIES", { "category" => "skills:1", "query" => "", "offset" => 0, "limit" => 2 })
+assert_eq(sk_p1["body"]["entries"].length, 2)
+assert_true(actor1.skill_reads <= 3, "1000 skills limit=2 should read <=3 skills, got #{actor1.skill_reads}")
+actor1.reset!
+sk_set = call_editor(3, "EDITOR_SET", { "category" => "skills:1", "id" => "1:500", "value" => true })
+assert_eq(sk_set["body"]["entry"]["value"], true)
+assert_true(actor1.skill_reads <= 2, "set skill should only read target skill, got #{actor1.skill_reads}")
+
+actor1.reset!
+st_p1 = call_editor(3, "EDITOR_ENTRIES", { "category" => "states:1", "query" => "", "offset" => 0, "limit" => 2 })
+assert_eq(st_p1["body"]["entries"].length, 2)
+assert_true(actor1.state_reads <= 3, "500 states limit=2 should read <=3 states, got #{actor1.state_reads}")
+actor1.reset!
+st_set = call_editor(3, "EDITOR_SET", { "category" => "states:1", "id" => "1:120", "value" => true })
+assert_eq(st_set["body"]["entry"]["value"], true)
+assert_true(actor1.state_reads <= 2, "set state should only read target state, got #{actor1.state_reads}")
+
+# 3. 1,000,000-element Array: O(1) index access & allocation for offset=0 and offset=999_500
+big_array = Array.new(1_000_000, 7)
+big_array[0] = 111
+big_array[999_500] = 222
+big_array[999_999] = 333
+$big_array_reads = 0
+def big_array.[](idx, *rest)
+  $big_array_reads += 1
+  super
+end
+$game_variables.raw_set(1, big_array)
+
+$describe_var_calls = 0
+$big_array_reads = 0
+GC.start
+malloc_before = GC.stat(:malloc_increase_bytes)
+t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+a0 = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:1", "query" => "", "offset" => 0, "limit" => 1 })
+t1 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+malloc_delta = GC.stat(:malloc_increase_bytes) - malloc_before
+assert_eq(a0["body"]["entries"].length, 1)
+assert_eq(a0["body"]["entries"][0]["label"], "[0]")
+assert_eq(a0["body"]["entries"][0]["value"], 111)
+assert_eq(a0["body"]["nextOffset"], 1)
+assert_eq($describe_var_calls, 1, "1M array limit=1 must describe only 1 item")
+assert_eq($big_array_reads, 1, "1M array limit=1 must read only 1 element, got #{$big_array_reads}")
+assert_true(malloc_delta < 256 * 1024, "1M array limit=1 must not enumerate all indices (malloc=#{malloc_delta})")
+assert_true((t1 - t0) < 0.05, "1M array limit=1 must be fast (elapsed=#{t1 - t0}s)")
+
+$describe_var_calls = 0
+$big_array_reads = 0
+GC.start
+malloc_before = GC.stat(:malloc_increase_bytes)
+a_late = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:1", "query" => "", "offset" => 999_500, "limit" => 1 })
+malloc_delta_late = GC.stat(:malloc_increase_bytes) - malloc_before
+assert_eq(a_late["body"]["entries"][0]["label"], "[999500]")
+assert_eq(a_late["body"]["entries"][0]["value"], 222)
+assert_eq(a_late["body"]["nextOffset"], 999_501)
+assert_eq($describe_var_calls, 1, "1M array late offset limit=1 must describe only 1 item")
+assert_eq($big_array_reads, 1, "1M array late offset limit=1 must read only 1 element, got #{$big_array_reads}")
+assert_true(malloc_delta_late < 256 * 1024, "1M array late offset must not enumerate all indices (malloc=#{malloc_delta_late})")
+
+a_last = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:1", "query" => "", "offset" => 999_999, "limit" => 1 })
+assert_eq(a_last["body"]["entries"][0]["value"], 333)
+assert_eq(a_last["body"]["nextOffset"], nil, "exact last page of 1M array has nextOffset=nil")
+
+a_past = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:1", "query" => "", "offset" => 1_000_000, "limit" => 1 })
+assert_eq(a_past["body"]["entries"], [])
+assert_eq(a_past["body"]["nextOffset"], nil)
+
+# 4. Self-switch events: listing only summarizes current page; setting Event A never summarizes Event B
+ev_pages.each_value(&:reset_reads!)
+$page_summary_calls = 0
+$game_self_switches.reset!
+ev_p1 = call_editor(3, "EDITOR_SELF_SWITCH_EVENTS", { "mapId" => 1, "query" => "", "offset" => 0, "limit" => 2 })
+assert_eq(ev_p1["body"]["events"].map { |e| e["id"] }, [1, 2])
+assert_eq(ev_p1["body"]["nextOffset"], 2)
+assert_eq($page_summary_calls, 2, "list events limit=2 must only summarize 2 events, got #{$page_summary_calls}")
+assert_eq(ev_pages[3].list_reads, 0, "event 3 must not be summarized on page 1")
+assert_eq($game_self_switches.reads, 8, "list events limit=2 must only read 8 self switches, got #{$game_self_switches.reads}")
+
+ev_pages.each_value(&:reset_reads!)
+$page_summary_calls = 0
+ev_search = call_editor(3, "EDITOR_SELF_SWITCH_EVENTS", { "mapId" => 1, "query" => "targetgate", "offset" => 0, "limit" => 40 })
+assert_eq(ev_search["body"]["events"].map { |e| e["id"] }, [150])
+assert_eq(ev_search["body"]["nextOffset"], nil)
+assert_eq($page_summary_calls, 1, "search event must only summarize matched event")
+assert_eq(ev_pages[1].list_reads, 0, "non-matching event 1 must not be summarized")
+
+ev_pages.each_value(&:reset_reads!)
+$page_summary_calls = 0
+ev_set = call_editor(3, "EDITOR_SELF_SWITCH_SET", { "mapId" => 1, "eventId" => 1, "key" => "A", "value" => true })
+assert_eq(ev_set["body"]["event"]["switches"]["A"], true)
+assert_eq(ev_pages[2].list_reads, 0, "writing event 1 must summarize event 2 ZERO times")
+assert_eq(ev_pages[150].list_reads, 0, "writing event 1 must summarize event 150 ZERO times")
+assert_true($page_summary_calls <= 1, "writing event 1 must summarize event 1 at most once, got #{$page_summary_calls}")
+
+# 5. Pagination invariants: empty, named/unnamed boundary, live updates across pages, search+paginate, multibyte byte budget + var_path registration
+MkxpRuntimeEditor.reset_state!
+$data_system = FakeSystem.new(
+  [""] + (1..12).map { |i| [2, 5, 9].include?(i) ? "KeyVar #{i}" : "" },
+  [""] + (1..10).map { |i| [3, 7].include?(i) ? "KeySw #{i}" : "" }
+)
+$game_variables = CountingVariables.new
+$game_switches = CountingSwitches.new
+(1..12).each { |i| $game_variables.raw_set(i, i * 10) }
+
+# Cross named ([2, 5, 9]) -> unnamed ([1, 3, 4, 6, 7, 8, 10, 11, 12]) with limit=4, updating live value before page 2
+collected_ids = []
+off = 0
+page_num = 0
+loop do
+  page_num += 1
+  $game_variables.raw_set(4, 9999) if page_num == 2 # live mutation before page 2!
+  res = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables", "query" => "", "offset" => off, "limit" => 4 })
+  entries = res["body"]["entries"]
+  if page_num == 2
+    v4 = entries.find { |e| e["id"] == "4" }
+    assert_eq(v4["value"], 9999, "next page must see live updated value")
+  end
+  collected_ids.concat(entries.map { |e| e["id"] })
+  off = res["body"]["nextOffset"]
+  break if off.nil?
+end
+assert_eq(collected_ids, %w[2 5 9 1 3 4 6 7 8 10 11 12], "named->unnamed pagination complete with no duplicates or gaps")
+
+# Empty search result
+empty_res = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables", "query" => "does_not_exist", "offset" => 0, "limit" => 40 })
+assert_eq(empty_res["body"]["entries"], [])
+assert_eq(empty_res["body"]["nextOffset"], nil)
+
+# Search + paginate across multiple pages ("变量" matches all 9 unnamed variables)
+search_ids = []
+off = 0
+loop do
+  res = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables", "query" => "变量", "offset" => off, "limit" => 4 })
+  search_ids.concat(res["body"]["entries"].map { |e| e["id"] })
+  off = res["body"]["nextOffset"]
+  break if off.nil?
+end
+assert_eq(search_ids, %w[1 3 4 6 7 8 10 11 12], "search pagination covers all matches without duplicates or gaps")
+
+# Multi-byte UTF-8 text (500 3-byte chars = 1500 bytes/entry -> 40 entries > 48 KiB) in Hash + Array
+# Verify byte-budget truncation AND that var paths are registered ONLY for delivered rows!
+big_text = "汉" * 500
+mb_hash = {}
+(1..40).each { |i| mb_hash["k#{i}"] = big_text }
+$game_variables.raw_set(2, mb_hash)
+paths_before = var_path_count
+$describe_var_calls = 0
+h_p1 = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:2", "query" => "", "offset" => 0, "limit" => 40 })
+p1_len = h_p1["body"]["entries"].length
+assert_true(p1_len > 0 && p1_len < 40, "multibyte hash must truncate by 48 KiB byte budget (got #{p1_len})")
+assert_eq(h_p1["body"]["nextOffset"], p1_len, "byte-truncated nextOffset must equal delivered count")
+assert_eq(var_path_count - paths_before, p1_len, "var paths must be registered ONLY for delivered rows (expected #{p1_len}, got #{var_path_count - paths_before})")
+
+# Finish paginating mb_hash and verify full concatenation without duplicates or omissions
+seen_keys = h_p1["body"]["entries"].map { |e| e["label"] }
+off = h_p1["body"]["nextOffset"]
+loop do
+  res = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:2", "query" => "", "offset" => off, "limit" => 40 })
+  seen_keys.concat(res["body"]["entries"].map { |e| e["label"] })
+  off = res["body"]["nextOffset"]
+  break if off.nil?
+end
+assert_eq(seen_keys, (1..40).map { |i| "k#{i}" }, "byte-truncated hash pagination complete with no duplicates or omissions")
+
+# Same byte-budget var_path check on Array
+mb_arr = Array.new(40, big_text)
+$game_variables.raw_set(5, mb_arr)
+paths_before = var_path_count
+arr_p1 = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:5", "query" => "", "offset" => 0, "limit" => 40 })
+arr_p1_len = arr_p1["body"]["entries"].length
+assert_true(arr_p1_len > 0 && arr_p1_len < 40, "multibyte array must truncate by 48 KiB byte budget")
+assert_eq(var_path_count - paths_before, arr_p1_len, "array var paths must be registered ONLY for delivered rows")
+seen_arr = arr_p1["body"]["entries"].map { |e| e["label"] }
+off = arr_p1["body"]["nextOffset"]
+loop do
+  res = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:5", "query" => "", "offset" => off, "limit" => 40 })
+  seen_arr.concat(res["body"]["entries"].map { |e| e["label"] })
+  off = res["body"]["nextOffset"]
+  break if off.nil?
+end
+assert_eq(seen_arr, (0...40).map { |i| "[#{i}]" }, "byte-truncated array pagination complete with no duplicates or omissions")
+
+# Hash with 2,000 entries: requesting offset=50, limit=3 only describes 3 values (not 2,000)
+big_hash = {}
+(1..2000).each { |i| big_hash["h#{i}"] = i }
+$game_variables.raw_set(9, big_hash)
+$describe_var_calls = 0
+paths_before = var_path_count
+bh_page = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:9", "query" => "", "offset" => 50, "limit" => 3 })
+assert_eq(bh_page["body"]["entries"].map { |e| e["label"] }, %w[h51 h52 h53])
+assert_eq(bh_page["body"]["nextOffset"], 53)
+assert_eq($describe_var_calls, 3, "2000-entry hash limit=3 must describe only 3 items, got #{$describe_var_calls}")
+assert_eq(var_path_count - paths_before, 3, "2000-entry hash limit=3 must register only 3 paths")
+
+# Array search + pagination (matches indices containing "5" in 0...30 -> [5, 15, 25])
+$game_variables.raw_set(10, (0...30).to_a)
+$describe_var_calls = 0
+arr_s1 = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:10", "query" => "5", "offset" => 0, "limit" => 2 })
+assert_eq(arr_s1["body"]["entries"].map { |e| e["label"] }, ["[5]", "[15]"])
+assert_eq(arr_s1["body"]["nextOffset"], 2)
+assert_eq($describe_var_calls, 2, "array search limit=2 must describe only 2 items")
+arr_s2 = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:10", "query" => "5", "offset" => 2, "limit" => 2 })
+assert_eq(arr_s2["body"]["entries"].map { |e| e["label"] }, ["[25]"])
+assert_eq(arr_s2["body"]["nextOffset"], nil)
+
+# Single event row exceeding 48 KiB still returns as first row ("首行处理") and advances nextOffset by 1
+huge_pages = (1..200).map do
+  CountingPage.new(FakeCond.new(true, "A"), FakeGraphic.new(0, ""), [FakeCmd.new(401, ["汉" * 100])])
+end
+$game_map = FakeGameMap.new(1, FakeMap.new({
+  1 => FakeEvent.new(1, "HugeEv1", 1, 1, huge_pages),
+  2 => FakeEvent.new(2, "SmallEv2", 2, 2, [CountingPage.new(FakeCond.new(true, "A"), FakeGraphic.new(0, ""), [FakeCmd.new(401, ["ok"])])])
+}))
+ev_huge1 = call_editor(3, "EDITOR_SELF_SWITCH_EVENTS", { "mapId" => 1, "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(ev_huge1["body"]["events"].map { |e| e["id"] }, [1], "oversized first row must still be delivered")
+assert_eq(ev_huge1["body"]["nextOffset"], 1, "oversized first row advances nextOffset by 1")
+ev_huge2 = call_editor(3, "EDITOR_SELF_SWITCH_EVENTS", { "mapId" => 1, "query" => "", "offset" => 1, "limit" => 40 })
+assert_eq(ev_huge2["body"]["events"].map { |e| e["id"] }, [2])
+assert_eq(ev_huge2["body"]["nextOffset"], nil)
+
+puts "LAZY_PAGINATION_OK"
+'''
+        result = subprocess.run(
+            ["ruby", "-e", harness, str(script_path)],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
+        self.assertIn("LAZY_PAGINATION_OK", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

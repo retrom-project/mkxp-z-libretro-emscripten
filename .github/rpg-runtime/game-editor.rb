@@ -39,6 +39,56 @@ module ::MkxpRuntimeEditor
     end
   end
 
+  class PageCollector
+    attr_reader :items
+
+    def initialize(offset, limit, skipped: 0)
+      @offset = offset
+      @limit = limit
+      @matched = skipped
+      @items = []
+      @bytes = 0
+      @has_more = false
+    end
+
+    def done?
+      @has_more
+    end
+
+    def consider
+      return false if @has_more
+      if @matched < @offset
+        @matched += 1
+        return true
+      end
+      if @items.length >= @limit
+        @has_more = true
+        return false
+      end
+      built = yield
+      if ::Array === built
+        row, on_accept = built
+      else
+        row = built
+        on_accept = nil
+      end
+      size = Json.dump(row).bytesize + 1
+      if !@items.empty? && @bytes + size > MAX_PAGE_BYTES
+        @has_more = true
+        return false
+      end
+      on_accept.call if on_accept
+      @bytes += size
+      @items << row
+      @matched += 1
+      true
+    end
+
+    def result(key_name)
+      { key_name => @items, "nextOffset" => @has_more ? (@offset + @items.length) : nil }
+    end
+  end
+
   module Json
     module_function
 
@@ -602,20 +652,6 @@ module ::MkxpRuntimeEditor
       [query.strip.downcase, offset, limit]
     end
 
-    def page_items(rows, offset, limit, key_name)
-      slice = rows[offset, limit] || []
-      out = []
-      bytes = 0
-      slice.each do |row|
-        size = Json.dump(row).bytesize + 1
-        break if !out.empty? && bytes + size > MAX_PAGE_BYTES
-        bytes += size
-        out << row
-      end
-      next_offset = offset + out.length
-      { key_name => out, "nextOffset" => next_offset < rows.length ? next_offset : nil }
-    end
-
     def mark_map_refresh
       $game_map.need_refresh = true if $game_map && $game_map.respond_to?(:need_refresh=)
     end
@@ -682,21 +718,51 @@ module ::MkxpRuntimeEditor
       end
     end
 
-    def inventory_rows(category)
+    def item_fallback_prefix(category)
+      category == "items" ? "道具" : category == "weapons" ? "武器" : "护甲"
+    end
+
+    def page_inventory(category, query, offset, limit)
       source = item_source(category)
       raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE") unless source.is_a?(Array)
-      fallback = category == "items" ? "道具" : category == "weapons" ? "武器" : "护甲"
-      named = []
+      fallback = item_fallback_prefix(category)
+      pager = PageCollector.new(offset, limit)
       unnamed = []
       (1...source.length).each do |idx|
         item = source[idx]
         next unless item && item.respond_to?(:id) && item.id == idx
         raw_name = item.respond_to?(:name) ? safe_utf8(item.name.to_s).strip : ""
-        label = raw_name.empty? ? "#{fallback} #{item.id}" : raw_name
-        row = entry_hash(item.id.to_s, label, item_count(category, item), 0, item_max(item))
-        (raw_name.empty? ? unnamed : named) << row
+        if raw_name.empty?
+          unnamed << item
+          next
+        end
+        id_s = item.id.to_s
+        label = make_label(raw_name, id_s, 160)
+        next unless query.empty? || id_s.include?(query) || label.downcase.include?(query)
+        break unless pager.consider { entry_hash(id_s, label, item_count(category, item), 0, item_max(item)) }
       end
-      named + unnamed
+      unless pager.done?
+        unnamed.each do |item|
+          id_s = item.id.to_s
+          label = make_label("#{fallback} #{item.id}", id_s, 160)
+          next unless query.empty? || id_s.include?(query) || label.downcase.include?(query)
+          break unless pager.consider { entry_hash(id_s, label, item_count(category, item), 0, item_max(item)) }
+        end
+      end
+      pager.result("entries")
+    end
+
+    def single_inventory_entry(category, id)
+      source = item_source(category)
+      raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE") unless source.is_a?(Array)
+      return nil unless id =~ /\A[1-9]\d*\z/
+      idx = id.to_i
+      item = idx < source.length ? source[idx] : nil
+      return nil unless item && item.respond_to?(:id) && item.id == idx
+      fallback = item_fallback_prefix(category)
+      raw_name = item.respond_to?(:name) ? safe_utf8(item.name.to_s).strip : ""
+      label = raw_name.empty? ? "#{fallback} #{item.id}" : raw_name
+      entry_hash(id, label, item_count(category, item), 0, item_max(item))
     end
 
     # --- Variables (including nested Array & Hash collections) ---
@@ -757,15 +823,17 @@ module ::MkxpRuntimeEditor
       end
     end
 
-    def register_var_path(root, steps, category, label)
+    def preview_var_path(root, steps, category, label)
       identity = [root, steps.map { |kind, key| [kind, key.class.name, key] }]
       existing = @var_identities[identity]
-      return existing if existing
-      raise EditorError.new("RPG_GAME_EDITOR_INVALID") if @var_paths.size >= MAX_VAR_PATHS
+      return [existing, nil] if existing
       id = "#{root}:#{@var_paths.size + 1}"
-      @var_paths[id] = { root: root, steps: steps, category: category, label: label }
-      @var_identities[identity] = id
-      id
+      commit = proc do
+        raise EditorError.new("RPG_GAME_EDITOR_INVALID") if @var_paths.size >= MAX_VAR_PATHS
+        @var_paths[id] = { root: root, steps: steps, category: category, label: label }
+        @var_identities[identity] = id
+      end
+      [id, commit]
     end
 
     def path_for_var(id)
@@ -816,17 +884,30 @@ module ::MkxpRuntimeEditor
       !kind.nil? && kind == variable_scalar_kind(new_value)
     end
 
-    def variable_root_rows
+    def page_variable_roots(query, offset, limit)
       names = variable_names
-      named = []
+      pager = PageCollector.new(offset, limit)
       unnamed = []
       (1...names.length).each do |id|
         raw = safe_utf8(names[id].to_s).strip
-        label = raw.empty? ? "变量 #{id}" : raw
-        row = describe_variable(id.to_s, label, $game_variables[id], 0)
-        (raw.empty? ? unnamed : named) << row
+        if raw.empty?
+          unnamed << id
+          next
+        end
+        id_s = id.to_s
+        label = make_label(raw, id_s, 160)
+        next unless query.empty? || id_s.include?(query) || label.downcase.include?(query)
+        break unless pager.consider { describe_variable(id_s, label, $game_variables[id], 0) }
       end
-      named + unnamed
+      unless pager.done?
+        unnamed.each do |id|
+          id_s = id.to_s
+          label = make_label("变量 #{id}", id_s, 160)
+          next unless query.empty? || id_s.include?(query) || label.downcase.include?(query)
+          break unless pager.consider { describe_variable(id_s, label, $game_variables[id], 0) }
+        end
+      end
+      pager.result("entries")
     end
 
     def path_ancestor_frozen?(root_val, steps)
@@ -876,44 +957,60 @@ module ::MkxpRuntimeEditor
       container = read_var_path(root_val, parent[:steps])
       raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless collection?(container)
       frozen = path_ancestor_frozen?(root_val, parent[:steps])
-      rows = []
       if plain_array?(container)
-        indices = (0...container.length).select do |idx|
-          query.empty? || idx.to_s.include?(query) || "[#{idx}]".include?(query)
+        len = container.length
+        if query.empty?
+          return { "entries" => [], "nextOffset" => nil } if offset >= len
+          pager = PageCollector.new(offset, limit, skipped: offset)
+          idx = offset
+          while idx < len
+            break unless pager.consider do
+              label = "[#{idx}]"
+              steps = parent[:steps] + [[:array, idx]]
+              id, commit = preview_var_path(parent[:root], steps, category, label)
+              [describe_variable(id, label, container[idx], steps.length, read_only: frozen), commit]
+            end
+            idx += 1
+          end
+          pager.result("entries")
+        else
+          pager = PageCollector.new(offset, limit)
+          idx = 0
+          while idx < len
+            if "[#{idx}]".include?(query)
+              break unless pager.consider do
+                label = "[#{idx}]"
+                steps = parent[:steps] + [[:array, idx]]
+                id, commit = preview_var_path(parent[:root], steps, category, label)
+                [describe_variable(id, label, container[idx], steps.length, read_only: frozen), commit]
+              end
+            end
+            idx += 1
+          end
+          pager.result("entries")
         end
-        indices[offset, limit].to_a.each do |idx|
-          label = "[#{idx}]"
-          steps = parent[:steps] + [[:array, idx]]
-          id = register_var_path(parent[:root], steps, category, label)
-          rows << describe_variable(id, label, container[idx], steps.length, read_only: frozen)
-        end
-        page = page_items(rows, 0, limit, "entries")
-        next_off = offset + page["entries"].length
-        { "entries" => page["entries"], "nextOffset" => next_off < indices.length ? next_off : nil }
       else
-        entries = []
+        pager = PageCollector.new(offset, limit)
         raw_idx = 0
         container.each do |k, v|
           lbl, search_text, supported_key = hash_key_info(k)
           display_lbl = make_label(lbl, UNSUPPORTED_HASH_KEY_LABEL, 160)
           if query.empty? || display_lbl.downcase.include?(query) || search_text.downcase.include?(query)
-            entries << [k, v, display_lbl, supported_key, raw_idx]
+            ok = pager.consider do
+              if supported_key
+                steps = parent[:steps] + [[:hash, k]]
+                id, commit = preview_var_path(parent[:root], steps, category, display_lbl)
+                [describe_variable(id, display_lbl, v, steps.length, read_only: frozen), commit]
+              else
+                id = "#{parent[:root]}:u#{raw_idx}"
+                describe_variable(id, display_lbl, nil, parent[:steps].length + 1, read_only: true, unsupported_key: true)
+              end
+            end
+            break unless ok
           end
           raw_idx += 1
         end
-        entries[offset, limit].to_a.each do |k, v, display_lbl, supported_key, idx|
-          if supported_key
-            steps = parent[:steps] + [[:hash, k]]
-            id = register_var_path(parent[:root], steps, category, display_lbl)
-            rows << describe_variable(id, display_lbl, v, steps.length, read_only: frozen)
-          else
-            id = "#{parent[:root]}:u#{idx}"
-            rows << describe_variable(id, display_lbl, nil, parent[:steps].length + 1, read_only: true, unsupported_key: true)
-          end
-        end
-        page = page_items(rows, 0, limit, "entries")
-        next_off = offset + page["entries"].length
-        { "entries" => page["entries"], "nextOffset" => next_off < entries.length ? next_off : nil }
+        pager.result("entries")
       end
     end
 
@@ -940,18 +1037,46 @@ module ::MkxpRuntimeEditor
 
     # --- Switches ---
 
-    def switch_rows
+    def switch_names
       names = $data_system.respond_to?(:switches) ? $data_system.switches : nil
       raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE") unless names.is_a?(Array) && $game_switches.respond_to?(:[])
-      named = []
+      names
+    end
+
+    def page_switches(query, offset, limit)
+      names = switch_names
+      pager = PageCollector.new(offset, limit)
       unnamed = []
       (1...names.length).each do |id|
         raw = safe_utf8(names[id].to_s).strip
-        label = raw.empty? ? "开关 #{id}" : raw
-        row = entry_hash(id.to_s, label, !!$game_switches[id])
-        (raw.empty? ? unnamed : named) << row
+        if raw.empty?
+          unnamed << id
+          next
+        end
+        id_s = id.to_s
+        label = make_label(raw, id_s, 160)
+        next unless query.empty? || id_s.include?(query) || label.downcase.include?(query)
+        break unless pager.consider { entry_hash(id_s, label, !!$game_switches[id]) }
       end
-      named + unnamed
+      unless pager.done?
+        unnamed.each do |id|
+          id_s = id.to_s
+          label = make_label("开关 #{id}", id_s, 160)
+          next unless query.empty? || id_s.include?(query) || label.downcase.include?(query)
+          break unless pager.consider { entry_hash(id_s, label, !!$game_switches[id]) }
+        end
+      end
+      pager.result("entries")
+    end
+
+    def single_switch_entry(id)
+      names = switch_names
+      return nil unless id =~ /\A[1-9]\d*\z/
+      sid = id.to_i
+      return nil unless sid < names.length
+      raw = safe_utf8(names[sid].to_s).strip
+      label = raw.empty? ? "开关 #{sid}" : raw
+      entry_hash(id, label, !!$game_switches[sid])
     end
 
     # --- Actors ---
@@ -972,65 +1097,90 @@ module ::MkxpRuntimeEditor
       99
     end
 
-    def actor_fields_for(actor, actor_id)
+    def actor_field_descriptors(actor)
       if @rgss_ver == 1
-        maxhp = actor.respond_to?(:maxhp) && safe_int?(actor.maxhp) ? [actor.maxhp, 0].max : 9999
-        maxsp = actor.respond_to?(:maxsp) && safe_int?(actor.maxsp) ? [actor.maxsp, 0].max : 9999
-        maxhp_lim = actor.respond_to?(:maxhp_limit) && safe_int?(actor.maxhp_limit) ? [actor.maxhp_limit, 1].max : 9_999
         [
-          ["hp", "生命", :hp, :hp=, 0, maxhp],
-          ["sp", "魔法", :sp, :sp=, 0, maxsp],
-          ["level", "等级", :level, :level=, 1, actor_max_level(actor, actor_id)],
-          ["exp", "经验", :exp, :exp=, 0, 9_999_999],
-          ["maxhp", "最大生命", :maxhp, :maxhp=, 1, maxhp_lim],
-          ["maxsp", "最大魔法", :maxsp, :maxsp=, 0, 9_999],
-          ["str", "力量", :str, :str=, 1, 999],
-          ["dex", "灵巧", :dex, :dex=, 1, 999],
-          ["agi", "敏捷", :agi, :agi=, 1, 999],
-          ["int", "魔力", :int, :int=, 1, 999]
-        ].select { |_, _, g, s, _, _| actor.respond_to?(g) && actor.respond_to?(s) }
+          ["hp", "生命", :hp, :hp=],
+          ["sp", "魔法", :sp, :sp=],
+          ["level", "等级", :level, :level=],
+          ["exp", "经验", :exp, :exp=],
+          ["maxhp", "最大生命", :maxhp, :maxhp=],
+          ["maxsp", "最大魔法", :maxsp, :maxsp=],
+          ["str", "力量", :str, :str=],
+          ["dex", "灵巧", :dex, :dex=],
+          ["agi", "敏捷", :agi, :agi=],
+          ["int", "魔力", :int, :int=]
+        ].select { |_, _, g, s| actor.respond_to?(g) && actor.respond_to?(s) }
       elsif @rgss_ver == 2
-        maxhp = actor.respond_to?(:maxhp) && safe_int?(actor.maxhp) ? [actor.maxhp, 0].max : 9999
-        maxmp = actor.respond_to?(:maxmp) && safe_int?(actor.maxmp) ? [actor.maxmp, 0].max : 9999
-        maxhp_lim = actor.respond_to?(:maxhp_limit) && safe_int?(actor.maxhp_limit) ? [actor.maxhp_limit, 1].max : 9_999
         level_setter = actor.respond_to?(:change_level) ? :change_level : :level=
         exp_setter = actor.respond_to?(:change_exp) ? :change_exp : :exp=
         [
-          ["hp", "生命", :hp, :hp=, 0, maxhp],
-          ["mp", "魔法", :mp, :mp=, 0, maxmp],
-          ["level", "等级", :level, level_setter, 1, actor_max_level(actor, actor_id)],
-          ["exp", "经验", :exp, exp_setter, 0, 9_999_999],
-          ["maxhp", "最大生命", :maxhp, :maxhp=, 1, maxhp_lim],
-          ["maxmp", "最大魔法", :maxmp, :maxmp=, 0, 9_999],
-          ["atk", "攻击", :atk, :atk=, 1, 999],
-          ["def", "防御", :def, :def=, 1, 999],
-          ["spi", "精神", :spi, :spi=, 1, 999],
-          ["agi", "敏捷", :agi, :agi=, 1, 999]
-        ].select { |_, _, g, s, _, _| actor.respond_to?(g) && actor.respond_to?(s) }
+          ["hp", "生命", :hp, :hp=],
+          ["mp", "魔法", :mp, :mp=],
+          ["level", "等级", :level, level_setter],
+          ["exp", "经验", :exp, exp_setter],
+          ["maxhp", "最大生命", :maxhp, :maxhp=],
+          ["maxmp", "最大魔法", :maxmp, :maxmp=],
+          ["atk", "攻击", :atk, :atk=],
+          ["def", "防御", :def, :def=],
+          ["spi", "精神", :spi, :spi=],
+          ["agi", "敏捷", :agi, :agi=]
+        ].select { |_, _, g, s| actor.respond_to?(g) && actor.respond_to?(s) }
       else
-        mhp = actor.respond_to?(:mhp) && safe_int?(actor.mhp) ? [actor.mhp, 0].max : 9999
-        mmp = actor.respond_to?(:mmp) && safe_int?(actor.mmp) ? [actor.mmp, 0].max : 9999
-        max_tp = actor.respond_to?(:max_tp) && safe_int?(actor.max_tp) ? [actor.max_tp, 0].max : 100
         base = [
-          ["hp", "生命", :hp, :hp=, 0, mhp],
-          ["mp", "魔法", :mp, :mp=, 0, mmp],
-          ["tp", "TP", :tp, :tp=, 0, max_tp],
-          ["level", "等级", :level, :change_level, 1, actor_max_level(actor, actor_id)],
-          ["exp", "经验", :exp, :change_exp, 0, 999_999_999]
-        ].select { |_, _, g, s, _, _| actor.respond_to?(g) && actor.respond_to?(s) }
+          ["hp", "生命", :hp, :hp=],
+          ["mp", "魔法", :mp, :mp=],
+          ["tp", "TP", :tp, :tp=],
+          ["level", "等级", :level, :change_level],
+          ["exp", "经验", :exp, :change_exp]
+        ].select { |_, _, g, s| actor.respond_to?(g) && actor.respond_to?(s) }
         if actor.respond_to?(:param) && actor.respond_to?(:add_param)
           [
             ["mhp", "最大生命", 0], ["mmp", "最大魔法", 1], ["atk", "攻击", 2],
             ["def", "防御", 3], ["mat", "魔法攻击", 4], ["mdf", "魔法防御", 5],
             ["agi", "敏捷", 6], ["luk", "幸运", 7]
           ].each do |key, label, pid|
-            pmin = actor.respond_to?(:param_min) && safe_int?(actor.param_min(pid)) ? actor.param_min(pid) : (pid == 1 ? 0 : 1)
-            pmax = actor.respond_to?(:param_max) && safe_int?(actor.param_max(pid)) ? actor.param_max(pid) : 999_999
-            pmax = pmin if pmax < pmin
-            base << [key, label, [:param, pid], [:add_param, pid], pmin, pmax]
+            base << [key, label, [:param, pid], [:add_param, pid]]
           end
         end
         base
+      end
+    end
+
+    def actor_field_bounds(actor, actor_id, key, getter)
+      if getter.is_a?(Array) && getter[0] == :param
+        pid = getter[1]
+        pmin = actor.respond_to?(:param_min) && safe_int?(actor.param_min(pid)) ? actor.param_min(pid) : (pid == 1 ? 0 : 1)
+        pmax = actor.respond_to?(:param_max) && safe_int?(actor.param_max(pid)) ? actor.param_max(pid) : 999_999
+        pmax = pmin if pmax < pmin
+        return [pmin, pmax]
+      end
+      case key
+      when "hp"
+        lim_m = @rgss_ver == 3 ? :mhp : :maxhp
+        upper = actor.respond_to?(lim_m) && safe_int?(actor.public_send(lim_m)) ? [actor.public_send(lim_m), 0].max : 9999
+        [0, upper]
+      when "sp"
+        upper = actor.respond_to?(:maxsp) && safe_int?(actor.maxsp) ? [actor.maxsp, 0].max : 9999
+        [0, upper]
+      when "mp"
+        lim_m = @rgss_ver == 3 ? :mmp : :maxmp
+        upper = actor.respond_to?(lim_m) && safe_int?(actor.public_send(lim_m)) ? [actor.public_send(lim_m), 0].max : 9999
+        [0, upper]
+      when "tp"
+        upper = actor.respond_to?(:max_tp) && safe_int?(actor.max_tp) ? [actor.max_tp, 0].max : 100
+        [0, upper]
+      when "level"
+        [1, actor_max_level(actor, actor_id)]
+      when "exp"
+        [0, @rgss_ver == 3 ? 999_999_999 : 9_999_999]
+      when "maxhp"
+        upper = actor.respond_to?(:maxhp_limit) && safe_int?(actor.maxhp_limit) ? [actor.maxhp_limit, 1].max : 9_999
+        [1, upper]
+      when "maxsp", "maxmp"
+        [0, 9_999]
+      else
+        [1, 999]
       end
     end
 
@@ -1056,10 +1206,21 @@ module ::MkxpRuntimeEditor
       end
     end
 
-    def actor_rows(selected_actor_id = nil)
+    def build_actor_field_row(actor, actor_id, display, desc)
+      key, _field_label, getter, _setter = desc
+      min_val, max_val = actor_field_bounds(actor, actor_id, key, getter)
+      val = read_actor_field(actor, getter)
+      upper = [max_val, min_val].max
+      if safe_int?(val) && !%w[hp sp mp tp level].include?(key) && val > upper
+        upper = val
+      end
+      entry_hash("#{actor_id}:#{key}", display, val, min_val, upper)
+    end
+
+    def page_actors(selected_actor_id, query, offset, limit)
       members = party_members(all: false)
       raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE") unless members
-      rows = []
+      pager = PageCollector.new(offset, limit)
       seen = {}
       members.each do |actor|
         id = actor_id_of(actor)
@@ -1067,25 +1228,40 @@ module ::MkxpRuntimeEditor
         seen[id] = true
         next if selected_actor_id && id != selected_actor_id
         name = actor_name_of(actor, id)
-        actor_fields_for(actor, id).each do |key, field_label, getter, _setter, min_val, max_val|
-          val = read_actor_field(actor, getter)
-          display = selected_actor_id.nil? ? "#{name} · #{field_label}" : field_label
-          upper = [max_val, min_val].max
-          if safe_int?(val) && !%w[hp sp mp tp level].include?(key) && val > upper
-            upper = val
-          end
-          rows << entry_hash("#{id}:#{key}", display, val, min_val, upper)
+        actor_field_descriptors(actor).each do |desc|
+          key, field_label = desc[0], desc[1]
+          id_s = "#{id}:#{key}"
+          display = make_label(selected_actor_id.nil? ? "#{name} · #{field_label}" : field_label, id_s, 160)
+          next unless query.empty? || id_s.downcase.include?(query) || display.downcase.include?(query)
+          break unless pager.consider { build_actor_field_row(actor, id, display, desc) }
         end
+        break if pager.done?
       end
-      rows
+      pager.result("entries")
+    end
+
+    def single_actor_entry(selected_actor_id, id)
+      members = party_members(all: false)
+      raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE") unless members
+      m = /\A([1-9]\d*):([a-z]+)\z/.match(id)
+      return nil unless m
+      actor_id = m[1].to_i
+      field_key = m[2]
+      return nil if selected_actor_id && actor_id != selected_actor_id
+      actor = find_party_actor(actor_id)
+      return nil unless actor
+      desc = actor_field_descriptors(actor).find { |d| d[0] == field_key }
+      return nil unless desc
+      name = actor_name_of(actor, actor_id)
+      display = selected_actor_id.nil? ? "#{name} · #{desc[1]}" : desc[1]
+      build_actor_field_row(actor, actor_id, display, desc)
     end
 
     # --- Skills / States / Classes ---
 
-    def rows_for_actors(source, selected_actor_id, category)
+    def each_party_actor(source, selected_actor_id, category)
       members = party_members(all: false)
       raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE") unless members && source.is_a?(Array)
-      rows = []
       seen = {}
       members.each do |actor|
         id = actor_id_of(actor)
@@ -1093,9 +1269,8 @@ module ::MkxpRuntimeEditor
         seen[id] = true
         next if selected_actor_id && id != selected_actor_id
         name = actor_name_of(actor, id)
-        yield(actor, id, name, rows)
+        yield(actor, id, name)
       end
-      rows
     end
 
     def skill_learned?(actor, skill)
@@ -1106,18 +1281,43 @@ module ::MkxpRuntimeEditor
       end
     end
 
-    def skill_rows(selected_actor_id = nil)
+    def page_skills(selected_actor_id, query, offset, limit)
       source = $data_skills
-      rows_for_actors(source, selected_actor_id, "skills") do |actor, actor_id, actor_name, rows|
+      pager = PageCollector.new(offset, limit)
+      each_party_actor(source, selected_actor_id, "skills") do |actor, actor_id, actor_name|
         (1...source.length).each do |idx|
           skill = source[idx]
           next unless skill && skill.respond_to?(:id) && skill.id == idx
           sname = skill.respond_to?(:name) ? safe_utf8(skill.name.to_s).strip : ""
           next if sname.empty?
-          display = selected_actor_id.nil? ? "#{actor_name} · #{sname}" : sname
-          rows << entry_hash("#{actor_id}:#{skill.id}", display, skill_learned?(actor, skill))
+          id_s = "#{actor_id}:#{skill.id}"
+          display = make_label(selected_actor_id.nil? ? "#{actor_name} · #{sname}" : sname, id_s, 160)
+          next unless query.empty? || id_s.include?(query) || display.downcase.include?(query)
+          break unless pager.consider { entry_hash(id_s, display, skill_learned?(actor, skill)) }
         end
+        break if pager.done?
       end
+      pager.result("entries")
+    end
+
+    def single_skill_entry(selected_actor_id, id)
+      source = $data_skills
+      members = party_members(all: false)
+      raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE") unless members && source.is_a?(Array)
+      m = /\A([1-9]\d*):([1-9]\d*)\z/.match(id)
+      return nil unless m
+      actor_id = m[1].to_i
+      skill_id = m[2].to_i
+      return nil if selected_actor_id && actor_id != selected_actor_id
+      actor = find_party_actor(actor_id)
+      return nil unless actor && actor_supports_category?(actor, "skills")
+      skill = skill_id < source.length ? source[skill_id] : nil
+      return nil unless skill && skill.respond_to?(:id) && skill.id == skill_id
+      sname = skill.respond_to?(:name) ? safe_utf8(skill.name.to_s).strip : ""
+      return nil if sname.empty?
+      actor_name = actor_name_of(actor, actor_id)
+      display = selected_actor_id.nil? ? "#{actor_name} · #{sname}" : sname
+      entry_hash(id, display, skill_learned?(actor, skill))
     end
 
     def death_state?(actor, state)
@@ -1132,66 +1332,149 @@ module ::MkxpRuntimeEditor
       end
     end
 
-    def state_rows(selected_actor_id = nil)
+    def page_states(selected_actor_id, query, offset, limit)
       source = $data_states
-      rows_for_actors(source, selected_actor_id, "states") do |actor, actor_id, actor_name, rows|
+      pager = PageCollector.new(offset, limit)
+      each_party_actor(source, selected_actor_id, "states") do |actor, actor_id, actor_name|
         (1...source.length).each do |idx|
           state = source[idx]
           next unless state && state.respond_to?(:id) && state.id == idx
           next if death_state?(actor, state)
           sname = make_label(state.respond_to?(:name) ? state.name : "", "状态 #{state.id}", 160)
-          display = selected_actor_id.nil? ? "#{actor_name} · #{sname}" : sname
-          rows << entry_hash("#{actor_id}:#{state.id}", display, !!actor.state?(state.id))
+          id_s = "#{actor_id}:#{state.id}"
+          display = make_label(selected_actor_id.nil? ? "#{actor_name} · #{sname}" : sname, id_s, 160)
+          next unless query.empty? || id_s.include?(query) || display.downcase.include?(query)
+          break unless pager.consider { entry_hash(id_s, display, !!actor.state?(state.id)) }
         end
+        break if pager.done?
       end
+      pager.result("entries")
     end
 
-    def class_rows(selected_actor_id = nil)
+    def single_state_entry(selected_actor_id, id)
+      source = $data_states
+      members = party_members(all: false)
+      raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE") unless members && source.is_a?(Array)
+      m = /\A([1-9]\d*):([1-9]\d*)\z/.match(id)
+      return nil unless m
+      actor_id = m[1].to_i
+      state_id = m[2].to_i
+      return nil if selected_actor_id && actor_id != selected_actor_id
+      actor = find_party_actor(actor_id)
+      return nil unless actor && actor_supports_category?(actor, "states")
+      state = state_id < source.length ? source[state_id] : nil
+      return nil unless state && state.respond_to?(:id) && state.id == state_id
+      return nil if death_state?(actor, state)
+      sname = make_label(state.respond_to?(:name) ? state.name : "", "状态 #{state.id}", 160)
+      actor_name = actor_name_of(actor, actor_id)
+      display = selected_actor_id.nil? ? "#{actor_name} · #{sname}" : sname
+      entry_hash(id, display, !!actor.state?(state.id))
+    end
+
+    def page_classes(selected_actor_id, query, offset, limit)
       source = $data_classes
-      rows_for_actors(source, selected_actor_id, "classes") do |actor, actor_id, actor_name, rows|
-        current_id = actor.class_id
+      pager = PageCollector.new(offset, limit)
+      each_party_actor(source, selected_actor_id, "classes") do |actor, actor_id, actor_name|
+        current_id_loaded = false
+        current_id = nil
         (1...source.length).each do |idx|
           cls = source[idx]
           next unless cls && cls.respond_to?(:id) && cls.id == idx
           cname = make_label(cls.respond_to?(:name) ? cls.name : "", "职业 #{cls.id}", 160)
-          display = selected_actor_id.nil? ? "#{actor_name} · #{cname}" : cname
-          rows << entry_hash("#{actor_id}:#{cls.id}", display, cls.id == current_id)
+          id_s = "#{actor_id}:#{cls.id}"
+          display = make_label(selected_actor_id.nil? ? "#{actor_name} · #{cname}" : cname, id_s, 160)
+          next unless query.empty? || id_s.include?(query) || display.downcase.include?(query)
+          break unless pager.consider do
+            unless current_id_loaded
+              current_id = actor.class_id
+              current_id_loaded = true
+            end
+            entry_hash(id_s, display, cls.id == current_id)
+          end
         end
+        break if pager.done?
       end
+      pager.result("entries")
+    end
+
+    def single_class_entry(selected_actor_id, id)
+      source = $data_classes
+      members = party_members(all: false)
+      raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE") unless members && source.is_a?(Array)
+      m = /\A([1-9]\d*):([1-9]\d*)\z/.match(id)
+      return nil unless m
+      actor_id = m[1].to_i
+      class_id = m[2].to_i
+      return nil if selected_actor_id && actor_id != selected_actor_id
+      actor = find_party_actor(actor_id)
+      return nil unless actor && actor_supports_category?(actor, "classes")
+      cls = class_id < source.length ? source[class_id] : nil
+      return nil unless cls && cls.respond_to?(:id) && cls.id == class_id
+      cname = make_label(cls.respond_to?(:name) ? cls.name : "", "职业 #{cls.id}", 160)
+      actor_name = actor_name_of(actor, actor_id)
+      display = selected_actor_id.nil? ? "#{actor_name} · #{cname}" : cname
+      entry_hash(id, display, cls.id == actor.class_id)
     end
 
     # --- Party ---
 
-    def party_rows
+    def page_party(query, offset, limit)
       source = $data_actors
       members = party_members(all: true)
       raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE") unless source.is_a?(Array) && members
       positions = {}
-      member_by_id = {}
+      ordered_in_party = []
       members.each_with_index do |actor, idx|
         aid = actor_id_of(actor)
         next unless aid && !positions.key?(aid)
         positions[aid] = idx + 1
-        member_by_id[aid] = actor
+        data = aid < source.length ? source[aid] : nil
+        next unless data && data.respond_to?(:id) && data.id == aid
+        ordered_in_party << [data, actor, idx + 1]
       end
-      in_party = []
-      out_party = []
-      (1...source.length).each do |idx|
-        data = source[idx]
-        next unless data && data.respond_to?(:id) && data.id == idx
-        pos = positions[data.id] || 0
-        member = member_by_id[data.id]
-        raw_name = member && member.respond_to?(:name) ? member.name : (data.respond_to?(:name) ? data.name : "")
-        name = make_label(raw_name, "角色 #{data.id}", 160)
-        max_pos = pos > 0 ? members.length : members.length + 1
-        row = entry_hash(data.id.to_s, name, pos, 0, max_pos)
-        if pos > 0
-          in_party << [pos, row]
-        else
-          out_party << row
+      pager = PageCollector.new(offset, limit)
+      ordered_in_party.each do |data, member, pos|
+        id_s = data.id.to_s
+        raw_name = member.respond_to?(:name) ? member.name : (data.respond_to?(:name) ? data.name : "")
+        label = make_label(raw_name, "角色 #{data.id}", 160)
+        next unless query.empty? || id_s.include?(query) || label.downcase.include?(query)
+        break unless pager.consider { entry_hash(id_s, label, pos, 0, members.length) }
+      end
+      unless pager.done?
+        (1...source.length).each do |idx|
+          next if positions.key?(idx)
+          data = source[idx]
+          next unless data && data.respond_to?(:id) && data.id == idx
+          id_s = data.id.to_s
+          raw_name = data.respond_to?(:name) ? data.name : ""
+          label = make_label(raw_name, "角色 #{data.id}", 160)
+          next unless query.empty? || id_s.include?(query) || label.downcase.include?(query)
+          break unless pager.consider { entry_hash(id_s, label, 0, 0, members.length + 1) }
         end
       end
-      in_party.sort_by(&:first).map(&:last) + out_party
+      pager.result("entries")
+    end
+
+    def single_party_entry(id)
+      source = $data_actors
+      members = party_members(all: true)
+      raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE") unless source.is_a?(Array) && members
+      return nil unless id =~ /\A[1-9]\d*\z/
+      aid = id.to_i
+      data = aid < source.length ? source[aid] : nil
+      return nil unless data && data.respond_to?(:id) && data.id == aid
+      pos = 0
+      member = nil
+      members.each_with_index do |actor, idx|
+        next unless actor_id_of(actor) == aid
+        pos = idx + 1
+        member = actor
+        break
+      end
+      raw_name = member && member.respond_to?(:name) ? member.name : (data.respond_to?(:name) ? data.name : "")
+      name = make_label(raw_name, "角色 #{data.id}", 160)
+      max_pos = pos > 0 ? members.length : members.length + 1
+      entry_hash(id, name, pos, 0, max_pos)
     end
 
     def swap_party_order(pos_a, pos_b)
@@ -1225,28 +1508,32 @@ module ::MkxpRuntimeEditor
       [category, nil]
     end
 
-    def rows_for_category(category)
-      require_ready!
-      base, selected_actor_id = resolve_category(category)
+    def page_gold(query, offset, limit)
+      pager = PageCollector.new(offset, limit)
+      if query.empty? || "gold".include?(query) || "金币".include?(query)
+        pager.consider { entry_hash("gold", "金币", $game_party.gold, 0, gold_max) }
+      end
+      pager.result("entries")
+    end
+
+    def single_entry_for(base, selected_actor_id, id)
       case base
       when "gold"
-        [entry_hash("gold", "金币", $game_party.gold, 0, gold_max)]
+        id == "gold" ? entry_hash("gold", "金币", $game_party.gold, 0, gold_max) : nil
       when "items", "weapons", "armors"
-        inventory_rows(base)
-      when "variables"
-        variable_root_rows
+        single_inventory_entry(base, id)
       when "switches"
-        switch_rows
+        single_switch_entry(id)
       when "actors"
-        actor_rows(selected_actor_id)
+        single_actor_entry(selected_actor_id, id)
       when "skills"
-        skill_rows(selected_actor_id)
+        single_skill_entry(selected_actor_id, id)
       when "states"
-        state_rows(selected_actor_id)
+        single_state_entry(selected_actor_id, id)
       when "classes"
-        class_rows(selected_actor_id)
+        single_class_entry(selected_actor_id, id)
       when "party"
-        party_rows
+        single_party_entry(id)
       else
         raise EditorError.new("RPG_GAME_EDITOR_INVALID")
       end
@@ -1260,10 +1547,20 @@ module ::MkxpRuntimeEditor
       if category.start_with?("variables:")
         return variable_scope_entries(category, query, offset, limit)
       end
-      rows = rows_for_category(category).select do |row|
-        query.empty? || row["id"].downcase.include?(query) || row["label"].downcase.include?(query)
+      base, selected_actor_id = resolve_category(category)
+      case base
+      when "gold" then page_gold(query, offset, limit)
+      when "items", "weapons", "armors" then page_inventory(base, query, offset, limit)
+      when "variables" then page_variable_roots(query, offset, limit)
+      when "switches" then page_switches(query, offset, limit)
+      when "actors" then page_actors(selected_actor_id, query, offset, limit)
+      when "skills" then page_skills(selected_actor_id, query, offset, limit)
+      when "states" then page_states(selected_actor_id, query, offset, limit)
+      when "classes" then page_classes(selected_actor_id, query, offset, limit)
+      when "party" then page_party(query, offset, limit)
+      else
+        raise EditorError.new("RPG_GAME_EDITOR_INVALID")
       end
-      page_items(rows, offset, limit, "entries")
     end
 
     def set_entry(body)
@@ -1277,7 +1574,8 @@ module ::MkxpRuntimeEditor
       if category == "variables" || category.start_with?("variables:")
         return set_variable(category, id, value)
       end
-      entry = rows_for_category(category).find { |row| row["id"] == id }
+      base, selected_actor_id = resolve_category(category)
+      entry = single_entry_for(base, selected_actor_id, id)
       raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless entry && entry["valueType"] != "unsupported"
       case entry["valueType"]
       when "number"
@@ -1290,9 +1588,8 @@ module ::MkxpRuntimeEditor
       else
         raise EditorError.new("RPG_GAME_EDITOR_INVALID")
       end
-      base, _selected = resolve_category(category)
       apply_set(base, id, value)
-      updated = rows_for_category(category).find { |row| row["id"] == id }
+      updated = single_entry_for(base, selected_actor_id, id)
       if !updated || (%w[states classes party].include?(base) && updated["value"] != value)
         raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE")
       end
@@ -1370,9 +1667,9 @@ module ::MkxpRuntimeEditor
         actor_id = actor_id_str.to_i
         actor = find_party_actor(actor_id)
         raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless actor
-        spec = actor_fields_for(actor, actor_id).find { |k, *| k == field_key }
-        raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless spec
-        write_actor_field(actor, spec[3], value)
+        desc = actor_field_descriptors(actor).find { |k, *| k == field_key }
+        raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless desc
+        write_actor_field(actor, desc[3], value)
       else
         raise EditorError.new("RPG_GAME_EDITOR_INVALID")
       end
@@ -1412,12 +1709,14 @@ module ::MkxpRuntimeEditor
       current_info = map_info_for(current_id)
       raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE") unless current_info
       infos = map_infos
-      maps = infos.keys.select { |k| k.is_a?(Integer) && k > 0 && infos[k] }.sort.map do |mid|
-        { "id" => mid, "label" => map_label(mid, infos[mid]) }
-      end.select do |m|
-        query.empty? || m["label"].downcase.include?(query) || m["id"].to_s.include?(query)
+      sorted_ids = infos.keys.select { |k| ::Integer === k && k > 0 && infos[k] }.sort
+      pager = PageCollector.new(offset, limit)
+      sorted_ids.each do |mid|
+        label = map_label(mid, infos[mid])
+        next unless query.empty? || label.downcase.include?(query) || mid.to_s.include?(query)
+        break unless pager.consider { { "id" => mid, "label" => label } }
       end
-      page = page_items(maps, offset, limit, "maps")
+      page = pager.result("maps")
       {
         "currentMapId" => current_id,
         "currentMapName" => map_label(current_id, current_info),
@@ -1449,7 +1748,8 @@ module ::MkxpRuntimeEditor
     end
 
     def page_summary(page)
-      raw_list = page.respond_to?(:list) && page.list.is_a?(Array) ? page.list : []
+      raw = page.respond_to?(:list) ? page.list : nil
+      raw_list = raw.is_a?(Array) ? raw : []
       commands = raw_list.select { |c| c && c.respond_to?(:code) && c.code.is_a?(Integer) && c.code > 0 }
       text_codes = @rgss_ver == 1 ? [101, 401] : [401, 405]
       commands.each do |cmd|
@@ -1471,24 +1771,42 @@ module ::MkxpRuntimeEditor
       end
     end
 
-    def event_row(map_id, id, event)
-      switches = {}
-      SELF_SWITCH_KEYS.each do |key|
-        switches[key] = !!$game_self_switches[[map_id, id, key]]
-      end
+    def event_self_switch_pages(event)
       pages = event.respond_to?(:pages) && event.pages.is_a?(Array) ? event.pages : []
-      page_uses = []
+      matched = []
       pages.each_with_index do |page, idx|
         cond = page && page.respond_to?(:condition) ? page.condition : nil
         next unless cond && cond.respond_to?(:self_switch_valid) && cond.self_switch_valid
         ch = cond.respond_to?(:self_switch_ch) ? safe_utf8(cond.self_switch_ch.to_s) : ""
         next unless SELF_SWITCH_KEYS.include?(ch)
-        page_uses << { "key" => ch, "page" => idx + 1, "summary" => page_summary(page) }
-        break if page_uses.length >= 200
+        matched << [ch, idx + 1, page]
+        break if matched.length >= 200
+      end
+      matched
+    end
+
+    def event_has_self_switch_page?(event)
+      pages = event.respond_to?(:pages) && event.pages.is_a?(Array) ? event.pages : []
+      pages.any? do |page|
+        cond = page && page.respond_to?(:condition) ? page.condition : nil
+        next false unless cond && cond.respond_to?(:self_switch_valid) && cond.self_switch_valid
+        ch = cond.respond_to?(:self_switch_ch) ? safe_utf8(cond.self_switch_ch.to_s) : ""
+        SELF_SWITCH_KEYS.include?(ch)
+      end
+    end
+
+    def build_event_row(map_id, id, event, label: nil, matched_pages: nil)
+      switches = {}
+      SELF_SWITCH_KEYS.each do |key|
+        switches[key] = !!$game_self_switches[[map_id, id, key]]
+      end
+      pages_to_summarize = matched_pages || event_self_switch_pages(event)
+      page_uses = pages_to_summarize.map do |ch, page_num, page|
+        { "key" => ch, "page" => page_num, "summary" => page_summary(page) }
       end
       {
         "id" => id,
-        "label" => make_label(event.respond_to?(:name) ? event.name : "", "事件 #{id}", 160),
+        "label" => label || make_label(event.respond_to?(:name) ? event.name : "", "事件 #{id}", 160),
         "x" => event.respond_to?(:x) && safe_int?(event.x) ? event.x : 0,
         "y" => event.respond_to?(:y) && safe_int?(event.y) ? event.y : 0,
         "switches" => switches,
@@ -1496,30 +1814,29 @@ module ::MkxpRuntimeEditor
       }
     end
 
-    def event_rows(map_id)
-      unless $game_self_switches && $game_self_switches.respond_to?(:[])
-        raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE")
-      end
-      data = load_map_data(map_id)
-      rows = []
-      data.events.keys.select { |k| k.is_a?(Integer) && k > 0 }.sort.each do |id|
-        ev = data.events[id]
-        next unless ev
-        row = event_row(map_id, id, ev)
-        rows << row unless row["pageUses"].empty?
-      end
-      rows
-    end
-
     def list_events(body)
       require_ready!
       map_id = body["mapId"]
       raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless map_info_for(map_id)
       query, offset, limit = validate_page_args(body)
-      rows = event_rows(map_id).select do |ev|
-        query.empty? || ev["label"].downcase.include?(query) || ev["id"].to_s.include?(query)
+      unless $game_self_switches && $game_self_switches.respond_to?(:[])
+        raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE")
       end
-      page_items(rows, offset, limit, "events")
+      data = load_map_data(map_id)
+      sorted_ids = data.events.keys.select { |k| ::Integer === k && k > 0 }.sort
+      pager = PageCollector.new(offset, limit)
+      sorted_ids.each do |id|
+        ev = data.events[id]
+        next unless ev
+        label = nil
+        unless query.empty?
+          label = make_label(ev.respond_to?(:name) ? ev.name : "", "事件 #{id}", 160)
+          next unless label.downcase.include?(query) || id.to_s.include?(query)
+        end
+        next unless event_has_self_switch_page?(ev)
+        break unless pager.consider { build_event_row(map_id, id, ev, label: label) }
+      end
+      pager.result("events")
     end
 
     def set_self_switch(body)
@@ -1528,19 +1845,25 @@ module ::MkxpRuntimeEditor
       event_id = body["eventId"]
       key = body["key"]
       value = body["value"]
-      unless map_info_for(map_id) && event_id.is_a?(Integer) && event_id > 0 &&
+      unless map_info_for(map_id) && ::Integer === event_id && event_id > 0 &&
              SELF_SWITCH_KEYS.include?(key) && plain_bool?(value) &&
              $game_self_switches && $game_self_switches.respond_to?(:[]=)
         raise EditorError.new("RPG_GAME_EDITOR_INVALID")
       end
-      row = event_rows(map_id).find { |ev| ev["id"] == event_id }
-      unless row && row["pageUses"].any? { |u| u["key"] == key }
+      unless $game_self_switches.respond_to?(:[])
+        raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE")
+      end
+      data = load_map_data(map_id)
+      ev = data.events[event_id]
+      raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless ev
+      matched_pages = event_self_switch_pages(ev)
+      unless matched_pages.any? { |ch, _, _| ch == key }
         raise EditorError.new("RPG_GAME_EDITOR_INVALID")
       end
       $game_self_switches[[map_id, event_id, key]] = value
       mark_map_refresh
-      actual = event_rows(map_id).find { |ev| ev["id"] == event_id }
-      unless actual && actual["switches"][key] == value
+      actual = build_event_row(map_id, event_id, ev, matched_pages: matched_pages)
+      unless actual["switches"][key] == value
         raise EditorError.new("RPG_GAME_EDITOR_UNAVAILABLE")
       end
       { "event" => actual }
