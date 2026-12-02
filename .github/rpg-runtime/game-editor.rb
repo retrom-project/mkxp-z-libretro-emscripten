@@ -1147,14 +1147,7 @@ module ::MkxpRuntimeEditor
       end
     end
 
-    def actor_field_bounds(actor, actor_id, key, getter)
-      if getter.is_a?(Array) && getter[0] == :param
-        pid = getter[1]
-        pmin = actor.respond_to?(:param_min) && safe_int?(actor.param_min(pid)) ? actor.param_min(pid) : (pid == 1 ? 0 : 1)
-        pmax = actor.respond_to?(:param_max) && safe_int?(actor.param_max(pid)) ? actor.param_max(pid) : 999_999
-        pmax = pmin if pmax < pmin
-        return [pmin, pmax]
-      end
+    def actor_field_bounds(actor, actor_id, key)
       case key
       when "hp"
         lim_m = @rgss_ver == 3 ? :mhp : :maxhp
@@ -1195,10 +1188,77 @@ module ::MkxpRuntimeEditor
       val
     end
 
+    def eval_rgss3_param(base, plus, delta, mul, pmin, pmax)
+      value = base + (plus + delta)
+      value *= mul
+      [[value, pmax].min, pmin].max.to_i
+    end
+
+    def rgss3_param_spec(actor, pid)
+      return nil unless actor.respond_to?(:param_base) && actor.respond_to?(:param_plus) &&
+                        actor.respond_to?(:param_rate) && actor.respond_to?(:param_buff_rate)
+      base = actor.param_base(pid)
+      plus = actor.param_plus(pid)
+      rate = actor.param_rate(pid)
+      buff = actor.param_buff_rate(pid)
+      return nil unless safe_num?(base) && safe_num?(plus) && safe_num?(rate) && safe_num?(buff)
+      mul = rate * buff
+      return nil unless safe_num?(mul)
+      pmin = actor.respond_to?(:param_min) && safe_int?(actor.param_min(pid)) ? actor.param_min(pid) : (pid == 1 ? 0 : 1)
+      pmax = actor.respond_to?(:param_max) && safe_int?(actor.param_max(pid)) ? actor.param_max(pid) : 999_999
+      return nil if pmax < pmin
+      actual = read_actor_field(actor, [:param, pid])
+      return nil unless safe_int?(actual)
+      return nil unless eval_rgss3_param(base, plus, 0, mul, pmin, pmax) == actual
+      { base: base, plus: plus, mul: mul, pmin: pmin, pmax: pmax, actual: actual }
+    end
+
+    def solve_rgss3_param_delta(spec, target)
+      actual = spec[:actual]
+      return 0 if target == actual
+      base = spec[:base]
+      plus = spec[:plus]
+      mul = spec[:mul]
+      pmin = spec[:pmin]
+      pmax = spec[:pmax]
+      raise EditorError.new("RPG_GAME_EDITOR_INVALID") if mul == 0
+      moving_up = target > actual
+      dir = (moving_up ? 1 : -1) * (mul > 0 ? 1 : -1)
+      reached = proc do |d|
+        v = eval_rgss3_param(base, plus, d, mul, pmin, pmax)
+        moving_up ? v >= target : v <= target
+      end
+      lo = 0
+      hi = 1
+      while !reached.call(hi * dir)
+        raise EditorError.new("RPG_GAME_EDITOR_INVALID") if hi >= MAX_SAFE_INTEGER
+        lo = hi
+        hi = [hi * 2, MAX_SAFE_INTEGER].min
+      end
+      while lo + 1 < hi
+        mid = (lo + hi) / 2
+        if reached.call(mid * dir)
+          hi = mid
+        else
+          lo = mid
+        end
+      end
+      delta = hi * dir
+      unless eval_rgss3_param(base, plus, delta, mul, pmin, pmax) == target &&
+             safe_int?(delta) && safe_num?(plus + delta)
+        raise EditorError.new("RPG_GAME_EDITOR_INVALID")
+      end
+      delta
+    end
+
     def write_actor_field(actor, setter, value)
       if setter.is_a?(Array) && setter[0] == :add_param
         pid = setter[1]
-        actor.add_param(pid, value - actor.param(pid))
+        spec = rgss3_param_spec(actor, pid)
+        raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless spec
+        delta = solve_rgss3_param_delta(spec, value)
+        return if delta == 0
+        actor.add_param(pid, delta)
       elsif setter == :change_level || setter == :change_exp
         actor.public_send(setter, value, false)
       else
@@ -1208,7 +1268,19 @@ module ::MkxpRuntimeEditor
 
     def build_actor_field_row(actor, actor_id, display, desc)
       key, _field_label, getter, _setter = desc
-      min_val, max_val = actor_field_bounds(actor, actor_id, key, getter)
+      if getter.is_a?(Array) && getter[0] == :param
+        spec = rgss3_param_spec(actor, getter[1])
+        unless spec
+          return {
+            "id" => "#{actor_id}:#{key}",
+            "label" => make_label(display, "#{actor_id}:#{key}", 160),
+            "value" => nil,
+            "valueType" => "unsupported"
+          }
+        end
+        return entry_hash("#{actor_id}:#{key}", display, spec[:actual], spec[:pmin], spec[:pmax])
+      end
+      min_val, max_val = actor_field_bounds(actor, actor_id, key)
       val = read_actor_field(actor, getter)
       upper = [max_val, min_val].max
       if safe_int?(val) && !%w[hp sp mp tp level].include?(key) && val > upper

@@ -480,17 +480,26 @@ class VxAceActor
   def initialize(id, name)
     @id = id; @name = name; @class_id = 1
     @hp = 80; @mp = 30; @tp = 15; @level = 5; @exp = 500
-    @params = [120, 60, 20, 18, 16, 14, 12, 10]
+    @base_params = [120, 60, 20, 18, 16, 14, 12, 10]
+    @param_plus = [0, 0, 0, 0, 0, 0, 0, 0]
     @skills = []; @states = []
   end
-  def mhp; @params[0]; end
-  def mmp; @params[1]; end
+  def mhp; param(0); end
+  def mmp; param(1); end
   def max_tp; 100; end
   def max_level; 99; end
-  def param(i); @params[i]; end
+  def param_base(i); @base_params[i]; end
+  def param_plus(i); @param_plus[i]; end
+  def param_rate(_i); 1.0; end
+  def param_buff_rate(_i); 1.0; end
   def param_min(i); i == 1 ? 0 : 1; end
   def param_max(_i); 9999; end
-  def add_param(i, d); @params[i] += d; end
+  def param(i)
+    value = param_base(i) + param_plus(i)
+    value *= param_rate(i) * param_buff_rate(i)
+    [[value, param_max(i)].min, param_min(i)].max.to_i
+  end
+  def add_param(i, d); @param_plus[i] += d; end
   def hp=(v); @hp = v; end
   def mp=(v); @mp = v; end
   def tp=(v); @tp = v; end
@@ -612,7 +621,7 @@ class FloatTpActor
   attr_reader :id, :name, :hp, :mp, :tp, :level, :exp, :class_id
   def initialize
     @id = 1; @name = "😀" * 100
-    @hp = 50; @mp = 20; @tp = 17.85; @level = 1; @exp = 0; @class_id = 1
+    @hp = 50; @mp = 20; @tp = 17.85; @level = 1; @exp = 1_500_000_000; @class_id = 1
   end
   def mhp; 100; end; def mmp; 50; end; def max_tp; 100; end; def max_level; 99; end
   def hp=(v); @hp = v; end; def mp=(v); @mp = v; end; def tp=(v); @tp = v; end
@@ -650,8 +659,10 @@ assert_eq(tp_row["valueType"], "number", "float tp must be number")
 assert_eq(tp_row["value"], 17, "float tp truncated to int")
 tp_set = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:tp", "value" => 60 })
 assert_eq(tp_set["body"]["entry"]["value"], 60, "tp updated")
+exp_row = actor_rows["body"]["entries"].find { |e| e["id"] == "1:exp" }
+assert_eq(exp_row["max"], 1_500_000_000, "existing limit-broken stat expands upper bound")
 atk_row = actor_rows["body"]["entries"].find { |e| e["id"] == "1:atk" }
-assert_eq(atk_row["max"], 1500, "existing limit-broken stat expands upper bound")
+assert_eq(atk_row["valueType"], "unsupported", "unverifiable custom VX Ace param is read-only")
 
 # 2. UTF-16 code unit alignment on labels and text variables (supplementary plane emoji)
 $game_variables[2] = "😀" * 300 # 300 chars but 600 UTF-16 code units (> 500)
@@ -1436,6 +1447,265 @@ puts "LAZY_PAGINATION_OK"
         )
         self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
         self.assertIn("LAZY_PAGINATION_OK", result.stdout)
+
+    def test_ruby_editor_vx_ace_param_formula_and_edge_cases(self) -> None:
+        script_path = RECIPE / "game-editor.rb"
+        harness = r'''
+require "json"
+load ARGV[0]
+
+def assert_eq(actual, expected, msg = "")
+  raise "ASSERT_EQ FAILED #{msg}: expected #{expected.inspect}, got #{actual.inspect}" unless actual == expected
+end
+
+def call_editor(ver, type, body = {})
+  JSON.parse(MkxpRuntimeEditor.dispatch(JSON.generate({ "type" => type, "body" => body }), ver))
+end
+
+FakeSystem = Struct.new(:variables, :switches)
+class FakeVars; def initialize; @d = []; end; def [](i); @d[i].nil? ? 0 : @d[i]; end; def []=(i, v); @d[i] = v; end; end
+class FakeSw; def initialize; @d = []; end; def [](i); @d[i] || false; end; def []=(i, v); @d[i] = v; end; end
+class FakeMap; attr_accessor :need_refresh; def initialize(id); @id = id; end; def map_id; @id; end; end
+
+class Rgss3FormulaActor
+  attr_reader :id, :name, :hp, :mp, :tp, :level, :exp, :class_id
+  attr_reader :add_param_calls, :refresh_calls, :hp_calls, :mp_calls, :tp_calls, :level_calls, :exp_calls
+
+  def initialize(id, name, base:, equip:, plus:, rates:, buffs:)
+    @id = id; @name = name; @class_id = 1
+    @base = base.dup
+    @equip = equip.dup
+    @perm_plus = plus.dup
+    @rates = rates.dup
+    @buffs = buffs.dup
+    @hp = 100; @mp = 40; @tp = 10; @level = 5; @exp = 200
+    reset_counts!
+  end
+
+  def reset_counts!
+    @add_param_calls = 0
+    @refresh_calls = 0
+    @hp_calls = 0; @mp_calls = 0; @tp_calls = 0; @level_calls = 0; @exp_calls = 0
+  end
+
+  def perm_plus(i); @perm_plus[i]; end
+  def set_rate(i, r); @rates[i] = r; end
+  def set_buff(i, b); @buffs[i] = b; end
+
+  def param_base(i); @base[i]; end
+  def param_plus(i); @perm_plus[i] + @equip[i]; end
+  def param_rate(i); @rates[i]; end
+  def param_buff_rate(i); @buffs[i] * 0.25 + 1.0; end
+  def param_min(i); i == 1 ? 0 : 1; end
+  def param_max(i); (i == 0 || i == 1) ? 9999 : 999; end
+  def param(i)
+    value = param_base(i) + param_plus(i)
+    value *= param_rate(i) * param_buff_rate(i)
+    [[value, param_max(i)].min, param_min(i)].max.to_i
+  end
+
+  def mhp; param(0); end
+  def mmp; param(1); end
+  def max_tp; 100; end
+  def max_level; 99; end
+
+  def refresh
+    @refresh_calls += 1
+    @hp = [[@hp, mhp].min, 0].max
+    @mp = [[@mp, mmp].min, 0].max
+  end
+
+  def add_param(i, d)
+    @add_param_calls += 1
+    @perm_plus[i] += d
+    refresh
+  end
+
+  def hp=(v); @hp_calls += 1; @hp = v; end
+  def mp=(v); @mp_calls += 1; @mp = v; end
+  def tp=(v); @tp_calls += 1; @tp = v; end
+  def change_level(v, _show); @level_calls += 1; @level = v; end
+  def change_exp(v, _show); @exp_calls += 1; @exp = v; end
+end
+
+class CustomFormulaActor < Rgss3FormulaActor
+  # Non-standard script adds flat +50 AFTER multiplication, breaking standard RGSS3 inversion
+  def param(i)
+    super + 50
+  end
+end
+
+class FakeParty
+  def initialize(actors); @actors = actors; end
+  def members; @actors; end
+  def all_members; @actors; end
+end
+
+# Actor 1:
+# pid 0 (mhp): base=400, equip=100, plus=0, rate=1.0, buff=0 -> 500
+# pid 1 (mmp): base=50,  equip=10,  plus=0, rate=1.0, buff=0 -> 60
+# pid 2 (atk): base=35,  equip=15,  plus=0, rate=2.0, buff=0 -> 50 * 2.0 = 100
+# pid 3 (def): base=100, equip=50,  plus=550, rate=2.0, buff=0 -> 700 * 2.0 = 1400 -> clamped 999
+# pid 4 (mat): base=40,  equip=10,  plus=0, rate=1.0, buff=0 -> 50
+# pid 5 (mdf): base=40,  equip=10,  plus=0, rate=0.5, buff=0 -> 50 * 0.5 = 25
+# pid 6 (agi): base=10,  equip=0,   plus=0, rate=1.15, buff=0 -> 10 * 1.15 = 11.5 -> 11
+# pid 7 (luk): base=20,  equip=0,   plus=0, rate=1.2, buff=1 -> 20 * (1.2 * 1.25) = 30
+actor = Rgss3FormulaActor.new(
+  1, "Eric",
+  base:  [400, 50, 35, 100, 40, 40, 10, 20],
+  equip: [100, 10, 15,  50, 10, 10,  0,  0],
+  plus:  [  0,  0,  0, 550,  0,  0,  0,  0],
+  rates: [1.0, 1.0, 2.0, 2.0, 1.0, 0.5, 1.15, 1.2],
+  buffs: [  0,   0,   0,   0,   0,   0,    0,   1]
+)
+custom_actor = CustomFormulaActor.new(
+  2, "Custom",
+  base:  [400, 50, 35, 30, 30, 30, 30, 30],
+  equip: [  0,  0,  0,  0,  0,  0,  0,  0],
+  plus:  [  0,  0,  0,  0,  0,  0,  0,  0],
+  rates: [1.0, 1.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+  buffs: [  0,   0,   0,   0,   0,   0,   0,   0]
+)
+
+$data_system = FakeSystem.new([""], [""])
+$game_variables = FakeVars.new
+$game_switches = FakeSw.new
+$game_map = FakeMap.new(1)
+$game_party = FakeParty.new([actor, custom_actor])
+
+# 1. Rate = 2.0: 100 -> 120 must add +10 (not +20)
+assert_eq(actor.param(2), 100)
+actor.reset_counts!
+r = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:atk", "value" => 120 })
+assert_eq(r["type"], "EDITOR_SET_RESULT")
+assert_eq(r["body"]["entry"]["value"], 120, "100 -> 120 display value")
+assert_eq(actor.param(2), 120, "actual actor.param(2)")
+assert_eq(actor.perm_plus(2), 10, "permanent bonus must increase by +10, not +20")
+assert_eq(actor.add_param_calls, 1, "add_param called once")
+
+# 2. Unreachable target under rate = 2.0: 120 -> 121 must fail cleanly without calling add_param
+actor.reset_counts!
+r_bad = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:atk", "value" => 121 })
+assert_eq(r_bad["type"], "ERROR", "unreachable 121 under 2.0x must be rejected")
+assert_eq(r_bad["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+assert_eq(actor.param(2), 120, "display unchanged after unreachable rejection")
+assert_eq(actor.perm_plus(2), 10, "permanent bonus unchanged after unreachable rejection")
+assert_eq(actor.add_param_calls, 0, "add_param must not be called for unreachable target")
+assert_eq(actor.refresh_calls, 0, "refresh must not be triggered for unreachable target")
+
+# 3. Target == param_max (999) reachable via clamping under rate = 2.0
+actor.reset_counts!
+r_cap = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:atk", "value" => 999 })
+assert_eq(r_cap["body"]["entry"]["value"], 999)
+assert_eq(actor.perm_plus(2), 450, "minimum delta to hit 999 cap at 2.0x is +440 -> perm_plus=450")
+assert_eq(actor.add_param_calls, 1)
+
+# 4. Target == current value must be a no-op (0 add_param / 0 refresh calls)
+actor.reset_counts!
+r_noop = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:atk", "value" => 999 })
+assert_eq(r_noop["body"]["entry"]["value"], 999)
+assert_eq(actor.perm_plus(2), 450)
+assert_eq(actor.add_param_calls, 0, "equal target must not call add_param")
+assert_eq(actor.refresh_calls, 0, "equal target must not trigger refresh")
+
+# 5. Currently capped at param_max=999 (base+equip+plus=700, 2.0x -> 1400 -> 999), lower to 900
+assert_eq(actor.param(3), 999)
+actor.reset_counts!
+r_low = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:def", "value" => 900 })
+assert_eq(r_low["body"]["entry"]["value"], 900, "lowering from cap must land on exact 900")
+assert_eq(actor.param(3), 900)
+assert_eq(actor.perm_plus(3), 300, "lowering 700->450 subtracts 250 from perm_plus 550->300")
+assert_eq(actor.add_param_calls, 1)
+
+# 6. Rate = 1.0 (50 -> 85)
+actor.reset_counts!
+r_one = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:mat", "value" => 85 })
+assert_eq(r_one["body"]["entry"]["value"], 85)
+assert_eq(actor.perm_plus(4), 35)
+assert_eq(actor.add_param_calls, 1)
+
+# 7. Rate < 1.0 (0.5x): raising and lowering pick minimum-abs delta accounting for truncation
+assert_eq(actor.param(5), 25)
+actor.reset_counts!
+r_up = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:mdf", "value" => 30 })
+assert_eq(r_up["body"]["entry"]["value"], 30)
+assert_eq(actor.perm_plus(5), 10, "50->60 at 0.5x gives 30 with min abs delta +10")
+assert_eq(actor.add_param_calls, 1)
+
+actor.reset_counts!
+r_dn = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:mdf", "value" => 25 })
+assert_eq(r_dn["body"]["entry"]["value"], 25)
+assert_eq(actor.perm_plus(5), 1, "60->51 at 0.5x gives 25.5.to_i==25 with min abs delta -9 (not -10)")
+assert_eq(actor.add_param_calls, 1)
+
+actor.reset_counts!
+r_min = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:mdf", "value" => 1 })
+assert_eq(r_min["body"]["entry"]["value"], 1)
+assert_eq(actor.perm_plus(5), -47, "51->3 at 0.5x gives 1.5.to_i==1 with min abs delta -48")
+assert_eq(actor.add_param_calls, 1)
+
+# 8. IEEE-754 float rounding edge case (rate=1.15: 100*1.15 == 114.99999999999999 -> 114, 101*1.15 == 116.15 -> 116; 115 unreachable!)
+actor.reset_counts!
+r_f_unreach = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:agi", "value" => 115 })
+assert_eq(r_f_unreach["type"], "ERROR", "115 unreachable at 1.15x due to IEEE-754 truncation")
+assert_eq(r_f_unreach["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+assert_eq(actor.add_param_calls, 0)
+r_f_ok = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:agi", "value" => 114 })
+assert_eq(r_f_ok["body"]["entry"]["value"], 114)
+assert_eq(actor.perm_plus(6), 90, "10->100 at 1.15x gives 114.99999999999999.to_i==114 with delta +90")
+assert_eq(actor.add_param_calls, 1)
+
+# 9. Feature rate (1.2) * buff rate (1.25) = 1.5: 30 -> 45 adds +10
+assert_eq(actor.param(7), 30)
+actor.reset_counts!
+r_buff = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:luk", "value" => 45 })
+assert_eq(r_buff["body"]["entry"]["value"], 45)
+assert_eq(actor.perm_plus(7), 10)
+assert_eq(actor.add_param_calls, 1)
+
+# 10. Zero multiplier: equal value succeeds as no-op; different value rejected
+actor.set_rate(7, 0.0)
+assert_eq(actor.param(7), 1)
+actor.reset_counts!
+r_z_noop = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:luk", "value" => 1 })
+assert_eq(r_z_noop["body"]["entry"]["value"], 1)
+assert_eq(actor.add_param_calls, 0)
+r_z_bad = call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:luk", "value" => 2 })
+assert_eq(r_z_bad["type"], "ERROR")
+assert_eq(r_z_bad["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+assert_eq(actor.add_param_calls, 0)
+
+# 11. Custom-formula actor: derived params are read-only (unsupported) and reject writes; hp/mp/tp/level/exp remain editable
+c_entries = call_editor(3, "EDITOR_ENTRIES", { "category" => "actors:2", "query" => "", "offset" => 0, "limit" => 40 })
+c_atk = c_entries["body"]["entries"].find { |e| e["id"] == "2:atk" }
+c_hp = c_entries["body"]["entries"].find { |e| e["id"] == "2:hp" }
+assert_eq(c_atk["valueType"], "unsupported", "custom-formula derived param must be read-only unsupported")
+assert_eq(c_atk["value"], nil)
+assert_eq(c_hp["valueType"], "number", "hp on custom-formula actor remains editable")
+custom_actor.reset_counts!
+c_err = call_editor(3, "EDITOR_SET", { "category" => "actors:2", "id" => "2:atk", "value" => 150 })
+assert_eq(c_err["type"], "ERROR")
+assert_eq(c_err["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+assert_eq(custom_actor.add_param_calls, 0)
+
+# 12. HP/MP/TP/Level/Exp continue to use their dedicated setters (not add_param)
+actor.reset_counts!
+assert_eq(call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:hp", "value" => 250 })["body"]["entry"]["value"], 250)
+assert_eq(call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:mp", "value" => 55 })["body"]["entry"]["value"], 55)
+assert_eq(call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:tp", "value" => 80 })["body"]["entry"]["value"], 80)
+assert_eq(call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:level", "value" => 12 })["body"]["entry"]["value"], 12)
+assert_eq(call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:exp", "value" => 1234 })["body"]["entry"]["value"], 1234)
+assert_eq([actor.hp_calls, actor.mp_calls, actor.tp_calls, actor.level_calls, actor.exp_calls], [1, 1, 1, 1, 1])
+assert_eq(actor.add_param_calls, 0, "HP/MP/TP/Level/Exp must not call add_param")
+
+puts "VX_ACE_PARAM_OK"
+'''
+        result = subprocess.run(
+            ["ruby", "-e", harness, str(script_path)],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
+        self.assertIn("VX_ACE_PARAM_OK", result.stdout)
 
 
 if __name__ == "__main__":
