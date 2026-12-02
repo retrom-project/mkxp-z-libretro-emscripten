@@ -833,7 +833,7 @@ class CountingVars
     @set_calls = 0
   end
   def [](i)
-    @d[i].nil? ? 0 : @d[i]
+    nil.equal?(@d[i]) ? 0 : @d[i]
   end
   def []=(i, v)
     @set_calls += 1
@@ -904,7 +904,8 @@ end
 
 $data_system = FakeSystem.new([
   "", "TopGS", "ArrGS", "HashGS", "SwapHash", "SwapTop",
-  "EqRaise", "EqTrue", "CustomKeyHash", "PlainUtf8", "PlainSjis", "PlainBool", "PlainNum"
+  "EqRaise", "EqTrue", "CustomKeyHash", "PlainUtf8", "PlainSjis", "PlainBool", "PlainNum",
+  "WsHash", "SwapKeyHash", "BasicObjVar", "LyingSubVar"
 ], [""])
 $game_variables = CountingVars.new
 $game_switches = FakeSw.new
@@ -1068,6 +1069,58 @@ r11 = call_editor(3, "EDITOR_SET", { "category" => "variables", "id" => "11", "v
 assert_eq(r11["body"]["entry"]["value"], false)
 r12 = call_editor(3, "EDITOR_SET", { "category" => "variables", "id" => "12", "value" => -12.25 })
 assert_eq(r12["body"]["entry"]["value"], -12.25)
+
+# 6. Whitespace-only plain String Hash keys are supported and must not be labeled as unsupported
+$game_variables.raw_set(13, { "   " => 42, "" => 7, "\t" => "tab" })
+ws_list = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:13", "query" => "", "offset" => 0, "limit" => 40 })
+ws_entries = ws_list["body"]["entries"]
+assert_eq(ws_entries.length, 3)
+assert_eq(ws_entries[0]["label"], '"   "', "whitespace-only plain String key must not become unsupported label")
+assert_eq(ws_entries[0]["valueType"], "number")
+assert_eq(ws_entries[1]["label"], '""')
+assert_eq(ws_entries[2]["label"], '"\t"')
+ws_search_unsup = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:13", "query" => "不支持", "offset" => 0, "limit" => 40 })
+assert_eq(ws_search_unsup["body"]["entries"].length, 0, "supported whitespace key must not match unsupported label search")
+ws_edit = call_editor(3, "EDITOR_SET", { "category" => "variables:13", "id" => ws_entries[0]["id"], "value" => 99 })
+assert_eq(ws_edit["body"]["entry"]["value"], 99)
+assert_eq($game_variables[13]["   "], 99)
+
+# 7. Swapping a plain String Hash key to a GameString key between list and write must reject the write
+$game_variables.raw_set(14, { "foo" => "before" })
+sk_list = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:14", "query" => "", "offset" => 0, "limit" => 40 })
+foo_id = sk_list["body"]["entries"][0]["id"]
+swapped_key = GameString.new("foo", :swapped_key_state)
+$game_variables.raw_set(14, { swapped_key => "before" })
+$game_variables.reset_counts!
+sk_err = call_editor(3, "EDITOR_SET", { "category" => "variables:14", "id" => foo_id, "value" => "after" })
+assert_eq(sk_err["type"], "ERROR", "swapped GameString Hash key must reject write")
+assert_eq(sk_err["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+assert_eq($game_variables.set_calls, 0, "swapped GameString Hash key must not call setter")
+assert_eq($game_variables[14].keys.first.equal?(swapped_key), true)
+assert_eq($game_variables[14][swapped_key], "before")
+
+# 8. BasicObject and lying String/Array/Hash subclasses stay safely read-only
+class BasicKeyTrap < BasicObject
+  def hash; 99991; end
+  def eql?(other); equal?(other); end
+  def method_missing(m, *_a); ::Kernel.raise "BasicKeyTrap##{m} called"; end
+end
+class LyingString < String
+  def instance_of?(_cls); true; end
+  def to_s; raise "LyingString#to_s"; end
+  def inspect; raise "LyingString#inspect"; end
+end
+class LyingArray < Array
+  def instance_of?(_cls); true; end
+  def frozen?; false; end
+end
+$game_variables.raw_set(15, { BasicKeyTrap.new => 1, "plain" => BasicKeyTrap.new })
+$game_variables.raw_set(16, [LyingString.new("x"), LyingArray.new([1])])
+b_list = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:15", "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(b_list["body"]["entries"].map { |e| e["valueType"] }, ["unsupported", "unsupported"])
+assert_eq(b_list["body"]["entries"][0]["label"], "不支持的键")
+l_list = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:16", "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(l_list["body"]["entries"].map { |e| e["valueType"] }, ["unsupported", "unsupported"])
 
 puts "CUSTOM_OBJECTS_OK"
 '''

@@ -844,6 +844,26 @@ module ::MkxpRuntimeEditor
       raise EditorError.new("RPG_GAME_EDITOR_INVALID")
     end
 
+    def supported_hash_key_match?(stored, target)
+      if plain_string?(target)
+        plain_string?(stored) && valid_utf8_string?(stored) && stored.eql?(target)
+      elsif ::Symbol === target
+        ::Symbol === stored && stored.equal?(target)
+      elsif safe_int?(target)
+        safe_int?(stored) && stored.eql?(target)
+      else
+        false
+      end
+    end
+
+    def supported_hash_key_present?(hash, key)
+      return false unless plain_hash?(hash) && hash.key?(key)
+      hash.each_key do |stored|
+        return true if supported_hash_key_match?(stored, key)
+      end
+      false
+    end
+
     def read_var_path(root_val, steps)
       val = root_val
       steps.each do |kind, key|
@@ -851,7 +871,7 @@ module ::MkxpRuntimeEditor
           raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless plain_array?(val) && ::Integer === key && key >= 0 && key < val.length
           val = val[key]
         elsif kind == :hash
-          raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless plain_hash?(val) && val.key?(key)
+          raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless supported_hash_key_present?(val, key)
           val = val[key]
         else
           raise EditorError.new("RPG_GAME_EDITOR_INVALID")
@@ -870,7 +890,7 @@ module ::MkxpRuntimeEditor
         copy[key] = replace_var_path(copy[key], tail, new_value)
         copy
       elsif kind == :hash
-        raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless plain_hash?(current) && !OBJ_FROZEN.bind_call(current) && current.key?(key)
+        raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless supported_hash_key_present?(current, key) && !OBJ_FROZEN.bind_call(current)
         copy = current.dup
         copy[key] = replace_var_path(copy[key], tail, new_value)
         copy
@@ -919,7 +939,7 @@ module ::MkxpRuntimeEditor
           return true unless plain_array?(val) && ::Integer === key && key >= 0 && key < val.length
           val = val[key]
         elsif kind == :hash
-          return true unless plain_hash?(val) && val.key?(key)
+          return true unless supported_hash_key_present?(val, key)
           val = val[key]
         else
           return true
@@ -934,7 +954,7 @@ module ::MkxpRuntimeEditor
       if plain_string?(key)
         if valid_utf8_string?(key)
           norm = normalize_text(key)
-          [norm.empty? ? '""' : norm, norm, true]
+          [norm.strip.empty? ? norm.inspect : norm, norm, true]
         else
           [UNSUPPORTED_HASH_KEY_LABEL, UNSUPPORTED_HASH_KEY_LABEL, false]
         end
@@ -994,7 +1014,7 @@ module ::MkxpRuntimeEditor
         raw_idx = 0
         container.each do |k, v|
           lbl, search_text, supported_key = hash_key_info(k)
-          display_lbl = make_label(lbl, UNSUPPORTED_HASH_KEY_LABEL, 160)
+          display_lbl = supported_key ? make_label(lbl, '""', 160) : UNSUPPORTED_HASH_KEY_LABEL
           if query.empty? || display_lbl.downcase.include?(query) || search_text.downcase.include?(query)
             ok = pager.consider do
               if supported_key
@@ -1025,14 +1045,16 @@ module ::MkxpRuntimeEditor
       replacement = replace_var_path(root_val, path[:steps], write_val)
       $game_variables[path[:root]] = replacement
       mark_map_refresh
-      actual = read_var_path($game_variables[path[:root]], path[:steps])
+      after_root = $game_variables[path[:root]]
+      actual = read_var_path(after_root, path[:steps])
+      read_only = !path[:steps].empty? && path_ancestor_frozen?(after_root, path[:steps][0...-1])
       label = path[:label]
       if category == "variables"
         names = variable_names
         raw = safe_utf8(names[path[:root]].to_s).strip
         label = raw.empty? ? "变量 #{path[:root]}" : raw
       end
-      { "entry" => describe_variable(id, label, actual, path[:steps].length) }
+      { "entry" => describe_variable(id, label, actual, path[:steps].length, read_only: read_only) }
     end
 
     # --- Switches ---
