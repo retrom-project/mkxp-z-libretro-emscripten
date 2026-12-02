@@ -24,6 +24,7 @@ enum {
    EDITOR_ERROR = -1
 };
 static int editor_state;
+static uint32_t editor_req_seq;
 static char editor_req_buf[RUNTIME_EDITOR_MAX_REQUEST_BYTES + 1];
 static uint32_t editor_req_len;
 static char editor_res_buf[RUNTIME_EDITOR_MAX_RESPONSE_BYTES + 1];
@@ -110,6 +111,7 @@ EMSCRIPTEN_KEEPALIVE int runtime_editor_submit(const char *request)
 {
    uint32_t len = bounded_strlen(request, RUNTIME_EDITOR_MAX_REQUEST_BYTES);
    int previous;
+   uint32_t seq;
    if (len == 0 || len > RUNTIME_EDITOR_MAX_REQUEST_BYTES)
       return 0;
    previous = __atomic_load_n(&editor_state, __ATOMIC_ACQUIRE);
@@ -121,6 +123,10 @@ EMSCRIPTEN_KEEPALIVE int runtime_editor_submit(const char *request)
    memcpy(editor_req_buf, request, len);
    editor_req_buf[len] = '\0';
    editor_req_len = len;
+   seq = __atomic_load_n(&editor_req_seq, __ATOMIC_RELAXED) + 1;
+   if (seq == 0)
+      seq = 1;
+   __atomic_store_n(&editor_req_seq, seq, __ATOMIC_RELAXED);
    __atomic_store_n(&editor_state, EDITOR_PENDING, __ATOMIC_RELEASE);
    return 1;
 }
@@ -161,11 +167,20 @@ bool runtime_editor_is_running(void)
    return __atomic_load_n(&editor_state, __ATOMIC_ACQUIRE) == EDITOR_RUNNING;
 }
 
-bool runtime_editor_claim(void)
+uint32_t runtime_editor_pending_seq(void)
+{
+   if (__atomic_load_n(&editor_state, __ATOMIC_ACQUIRE) != EDITOR_PENDING)
+      return 0;
+   return __atomic_load_n(&editor_req_seq, __ATOMIC_RELAXED);
+}
+
+uint32_t runtime_editor_claim_seq(void)
 {
    int expected = EDITOR_PENDING;
-   return __atomic_compare_exchange_n(&editor_state, &expected, EDITOR_RUNNING,
-         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+   if (!__atomic_compare_exchange_n(&editor_state, &expected, EDITOR_RUNNING,
+         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return 0;
+   return __atomic_load_n(&editor_req_seq, __ATOMIC_RELAXED);
 }
 
 const char *runtime_editor_claimed_data(void)
@@ -197,18 +212,51 @@ static void editor_store_response(const char *data, uint32_t len, bool ok)
    __atomic_store_n(&editor_state, ok ? EDITOR_DONE : EDITOR_ERROR, __ATOMIC_RELEASE);
 }
 
-void runtime_editor_finish(const char *data, uint32_t len, bool ok)
+void runtime_editor_finish_seq(uint32_t seq, const char *data, uint32_t len, bool ok)
 {
+   if (seq == 0)
+      return;
    if (__atomic_load_n(&editor_state, __ATOMIC_ACQUIRE) != EDITOR_RUNNING)
+      return;
+   if (__atomic_load_n(&editor_req_seq, __ATOMIC_RELAXED) != seq)
       return;
    editor_store_response(data, len, ok);
 }
 
-void runtime_editor_abort_running(void)
+void runtime_editor_abort_claimed(uint32_t seq)
+{
+   if (seq == 0)
+      return;
+   if (__atomic_load_n(&editor_state, __ATOMIC_ACQUIRE) != EDITOR_RUNNING)
+      return;
+   if (__atomic_load_n(&editor_req_seq, __ATOMIC_RELAXED) != seq)
+      return;
+   editor_store_response(NULL, 0, false);
+}
+
+void runtime_editor_abort_pending_seq(uint32_t seq)
+{
+   int expected = EDITOR_PENDING;
+   if (seq == 0)
+      return;
+   if (__atomic_load_n(&editor_state, __ATOMIC_ACQUIRE) != EDITOR_PENDING)
+      return;
+   if (__atomic_load_n(&editor_req_seq, __ATOMIC_RELAXED) != seq)
+      return;
+   if (__atomic_compare_exchange_n(&editor_state, &expected, EDITOR_RUNNING,
+         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      editor_store_response(NULL, 0, false);
+}
+
+void runtime_editor_abort_all(void)
 {
    int state = __atomic_load_n(&editor_state, __ATOMIC_ACQUIRE);
-   if (state == EDITOR_PENDING && runtime_editor_claim())
+   if (state == EDITOR_PENDING) {
+      int expected = EDITOR_PENDING;
+      if (__atomic_compare_exchange_n(&editor_state, &expected, EDITOR_RUNNING,
+            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+         editor_store_response(NULL, 0, false);
+   } else if (state == EDITOR_RUNNING) {
       editor_store_response(NULL, 0, false);
-   else if (state == EDITOR_RUNNING)
-      editor_store_response(NULL, 0, false);
+   }
 }

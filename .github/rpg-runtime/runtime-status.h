@@ -18,11 +18,14 @@ enum {
 };
 bool runtime_editor_has_pending(void);
 bool runtime_editor_is_running(void);
-bool runtime_editor_claim(void);
+uint32_t runtime_editor_pending_seq(void);
+uint32_t runtime_editor_claim_seq(void);
 const char *runtime_editor_claimed_data(void);
 uint32_t runtime_editor_claimed_length(void);
-void runtime_editor_finish(const char *data, uint32_t len, bool ok);
-void runtime_editor_abort_running(void);
+void runtime_editor_finish_seq(uint32_t seq, const char *data, uint32_t len, bool ok);
+void runtime_editor_abort_claimed(uint32_t seq);
+void runtime_editor_abort_pending_seq(uint32_t seq);
+void runtime_editor_abort_all(void);
 void mkxp_runtime_poll_editor(void);
 
 #endif

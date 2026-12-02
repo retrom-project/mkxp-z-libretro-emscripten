@@ -38,12 +38,17 @@ def compile_status_lib(directory: str) -> ctypes.CDLL:
     lib.runtime_editor_reset.restype = None
     lib.runtime_editor_has_pending.restype = ctypes.c_bool
     lib.runtime_editor_is_running.restype = ctypes.c_bool
-    lib.runtime_editor_claim.restype = ctypes.c_bool
+    lib.runtime_editor_pending_seq.restype = ctypes.c_uint32
+    lib.runtime_editor_claim_seq.restype = ctypes.c_uint32
     lib.runtime_editor_claimed_data.restype = ctypes.c_char_p
     lib.runtime_editor_claimed_length.restype = ctypes.c_uint32
-    lib.runtime_editor_finish.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_bool]
-    lib.runtime_editor_finish.restype = None
-    lib.runtime_editor_abort_running.restype = None
+    lib.runtime_editor_finish_seq.argtypes = [ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_bool]
+    lib.runtime_editor_finish_seq.restype = None
+    lib.runtime_editor_abort_claimed.argtypes = [ctypes.c_uint32]
+    lib.runtime_editor_abort_claimed.restype = None
+    lib.runtime_editor_abort_pending_seq.argtypes = [ctypes.c_uint32]
+    lib.runtime_editor_abort_pending_seq.restype = None
+    lib.runtime_editor_abort_all.restype = None
     return lib
 
 
@@ -53,25 +58,39 @@ class MkxpGameEditorTests(unittest.TestCase):
             lib = compile_status_lib(directory)
             self.assertEqual(lib.runtime_editor_poll(), 0)
             self.assertFalse(lib.runtime_editor_has_pending())
+            self.assertEqual(lib.runtime_editor_pending_seq(), 0)
             self.assertEqual(lib.runtime_editor_submit(b""), 0)
             self.assertEqual(lib.runtime_editor_submit(b"x" * 16385), 0)
 
             payload = b'{"type":"EDITOR_CATEGORIES","body":{}}'
             self.assertEqual(lib.runtime_editor_submit(payload), 1)
             self.assertTrue(lib.runtime_editor_has_pending())
+            seq1 = lib.runtime_editor_pending_seq()
+            self.assertGreater(seq1, 0)
             self.assertEqual(lib.runtime_editor_submit(payload), 0)
             self.assertEqual(lib.runtime_editor_poll(), 0)
 
-            self.assertTrue(lib.runtime_editor_claim())
+            claimed1 = lib.runtime_editor_claim_seq()
+            self.assertEqual(claimed1, seq1)
             self.assertTrue(lib.runtime_editor_is_running())
             self.assertFalse(lib.runtime_editor_has_pending())
-            self.assertFalse(lib.runtime_editor_claim())
+            self.assertEqual(lib.runtime_editor_pending_seq(), 0)
+            self.assertEqual(lib.runtime_editor_claim_seq(), 0)
             self.assertEqual(lib.runtime_editor_claimed_length(), len(payload))
             self.assertEqual(lib.runtime_editor_claimed_data(), payload)
             self.assertEqual(lib.runtime_editor_submit(payload), 0)
 
             reply = b'{"type":"EDITOR_CATEGORIES_RESULT","body":{"categories":[]}}'
-            lib.runtime_editor_finish(reply, len(reply), True)
+            # Stale/zero seq finish or abort is ignored
+            lib.runtime_editor_finish_seq(0, reply, len(reply), True)
+            lib.runtime_editor_finish_seq(seq1 + 99, reply, len(reply), True)
+            lib.runtime_editor_abort_claimed(0)
+            lib.runtime_editor_abort_claimed(seq1 + 99)
+            lib.runtime_editor_abort_pending_seq(seq1)
+            self.assertTrue(lib.runtime_editor_is_running())
+            self.assertEqual(lib.runtime_editor_poll(), 0)
+
+            lib.runtime_editor_finish_seq(seq1, reply, len(reply), True)
             self.assertFalse(lib.runtime_editor_is_running())
             self.assertEqual(lib.runtime_editor_poll(), 1)
             self.assertEqual(lib.runtime_editor_response_length(), len(reply))
@@ -81,33 +100,60 @@ class MkxpGameEditorTests(unittest.TestCase):
 
             # Maximum 256 KiB response succeeds; 256 KiB + 1 is rejected cleanly
             self.assertEqual(lib.runtime_editor_submit(payload), 1)
-            self.assertTrue(lib.runtime_editor_claim())
+            seq2 = lib.runtime_editor_claim_seq()
+            self.assertGreater(seq2, seq1)
             max_ok = b"a" * 262144
-            lib.runtime_editor_finish(max_ok, len(max_ok), True)
+            lib.runtime_editor_finish_seq(seq2, max_ok, len(max_ok), True)
             self.assertEqual(lib.runtime_editor_poll(), 1)
             self.assertEqual(lib.runtime_editor_response_length(), 262144)
             lib.runtime_editor_reset()
 
             self.assertEqual(lib.runtime_editor_submit(payload), 1)
-            self.assertTrue(lib.runtime_editor_claim())
+            seq3 = lib.runtime_editor_claim_seq()
+            self.assertGreater(seq3, seq2)
             huge = b"a" * 262145
-            lib.runtime_editor_finish(huge, len(huge), True)
+            lib.runtime_editor_finish_seq(seq3, huge, len(huge), True)
             self.assertEqual(lib.runtime_editor_poll(), -1)
             self.assertIn(b"RPG_GAME_EDITOR_TOO_LARGE", lib.runtime_editor_response_buffer())
             lib.runtime_editor_reset()
 
-            # Abort flushes pending and running requests cleanly
+            # Stale seq cannot abort a newer pending or running request; matching seq/abort_all can
             self.assertEqual(lib.runtime_editor_submit(payload), 1)
-            lib.runtime_editor_abort_running()
-            self.assertFalse(lib.runtime_editor_is_running())
+            seq4 = lib.runtime_editor_pending_seq()
+            self.assertGreater(seq4, seq3)
+            lib.runtime_editor_abort_claimed(seq3)
+            lib.runtime_editor_abort_claimed(seq4)
+            lib.runtime_editor_abort_pending_seq(seq3)
+            self.assertTrue(lib.runtime_editor_has_pending())
+            self.assertEqual(lib.runtime_editor_poll(), 0)
+            lib.runtime_editor_abort_pending_seq(seq4)
+            self.assertFalse(lib.runtime_editor_has_pending())
             self.assertEqual(lib.runtime_editor_poll(), -1)
             self.assertIn(b"RPG_GAME_EDITOR_UNAVAILABLE", lib.runtime_editor_response_buffer())
             lib.runtime_editor_reset()
 
             self.assertEqual(lib.runtime_editor_submit(payload), 1)
-            self.assertTrue(lib.runtime_editor_claim())
+            seq5 = lib.runtime_editor_claim_seq()
             self.assertTrue(lib.runtime_editor_is_running())
-            lib.runtime_editor_abort_running()
+            lib.runtime_editor_abort_claimed(seq4)
+            self.assertTrue(lib.runtime_editor_is_running())
+            lib.runtime_editor_abort_claimed(seq5)
+            self.assertFalse(lib.runtime_editor_is_running())
+            self.assertEqual(lib.runtime_editor_poll(), -1)
+            self.assertIn(b"RPG_GAME_EDITOR_UNAVAILABLE", lib.runtime_editor_response_buffer())
+            lib.runtime_editor_reset()
+
+            # Teardown abort_all wakes both pending and running waiters
+            self.assertEqual(lib.runtime_editor_submit(payload), 1)
+            lib.runtime_editor_abort_all()
+            self.assertFalse(lib.runtime_editor_has_pending())
+            self.assertEqual(lib.runtime_editor_poll(), -1)
+            self.assertIn(b"RPG_GAME_EDITOR_UNAVAILABLE", lib.runtime_editor_response_buffer())
+            lib.runtime_editor_reset()
+
+            self.assertEqual(lib.runtime_editor_submit(payload), 1)
+            self.assertGreater(lib.runtime_editor_claim_seq(), 0)
+            lib.runtime_editor_abort_all()
             self.assertFalse(lib.runtime_editor_is_running())
             self.assertEqual(lib.runtime_editor_poll(), -1)
             self.assertIn(b"RPG_GAME_EDITOR_UNAVAILABLE", lib.runtime_editor_response_buffer())
@@ -142,9 +188,11 @@ class MkxpGameEditorTests(unittest.TestCase):
         self.assertLess(run_func.index("reset_syntax_transform_for_next_eval"), run_func.index('"dispatch"'))
         rescue_func = util_cpp.split("static VALUE run_editor_rescue", 1)[1].split("void _sandbox_yield_run_editor", 1)[0]
         self.assertIn("reset_syntax_transform_for_next_eval", rescue_func)
-        # Verify nested SANDBOX_YIELD guard and paused in-flight pumping
+        # Verify nested SANDBOX_YIELD guard, paused in-flight pumping, and disarm-before-publish ordering
         self.assertIn("if (sb().in_editor_call)", patched_map["mkxp-z/binding-sandbox/binding-util.h"])
         self.assertIn("runtime_editor_is_running()", patched_map["mkxp-z/src/core.cpp"])
+        coro_op = util_cpp.split("void _sandbox_yield_run_editor::operator()()", 1)[1].split("void _sandbox_yield_run_editor::end()", 1)[0]
+        self.assertLess(coro_op.index("claimed_seq = 0;"), coro_op.index("runtime_editor_finish_seq("))
 
     def test_ruby_editor_supports_xp_vx_vxace_and_structured_variables(self):
         script_path = RECIPE / "game-editor.rb"
@@ -1706,6 +1754,58 @@ puts "VX_ACE_PARAM_OK"
         )
         self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
         self.assertIn("VX_ACE_PARAM_OK", result.stdout)
+
+    def test_editor_mailbox_ownership_and_cleanup_interleaving(self) -> None:
+        patcher = load_patcher()
+        script_bytes = (RECIPE / "game-editor.rb").read_bytes()
+        util_h = patcher.patch_binding_util_h((ROOT / "mkxp-z/binding-sandbox/binding-util.h").read_text(encoding="utf-8"))
+        util_cpp = patcher.patch_binding_util_cpp(
+            (ROOT / "mkxp-z/binding-sandbox/binding-util.cpp").read_text(encoding="utf-8"),
+            script_bytes,
+        )
+        core_cpp = patcher.patch_core_cpp((ROOT / "mkxp-z/src/core.cpp").read_text(encoding="utf-8"))
+
+        struct_start = util_h.index("    struct _sandbox_yield_run_editor : boost::asio::coroutine {")
+        struct_end = util_h.index("    };", struct_start) + len("    };")
+        editor_struct = util_h[struct_start:struct_end] + "\n"
+
+        coro_start = util_cpp.index("void _sandbox_yield_run_editor::operator()() {")
+        coro_end = util_cpp.index("\n}\n", util_cpp.index("void _sandbox_yield_run_editor::end() noexcept {")) + 3
+        editor_coro = util_cpp[coro_start:coro_end]
+
+        deinit_start = core_cpp.index("static void deinit_sandbox() {\n") + len("static void deinit_sandbox() {\n")
+        deinit_end = core_cpp.index("    bool shared_state_was_initialized", deinit_start)
+        deinit_editor = core_cpp[deinit_start:deinit_end]
+
+        poll_start = core_cpp.index('extern "C" void mkxp_runtime_poll_editor(void) {')
+        poll_end = core_cpp.index("#endif\n\nextern \"C\" RETRO_API void retro_unload_game()", poll_start)
+        poll_editor = core_cpp[poll_start:poll_end]
+
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "actual-editor-struct.inc").write_text(editor_struct, encoding="utf-8")
+            (work / "actual-editor-coro.inc").write_text(editor_coro, encoding="utf-8")
+            (work / "actual-deinit-editor.inc").write_text(deinit_editor, encoding="utf-8")
+            (work / "actual-poll-editor.inc").write_text(poll_editor, encoding="utf-8")
+            status_obj = work / "runtime-status.o"
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", str(RECIPE / "runtime-status.c"), "-o", str(status_obj)],
+                check=True, capture_output=True, text=True,
+            )
+            binary = work / "test-mailbox"
+            compiled = subprocess.run(
+                [
+                    "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                    "-I", str(work), "-I", str(RECIPE),
+                    str(RECIPE / "test-game-editor-mailbox.cpp"), str(status_obj),
+                    "-o", str(binary),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            run = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + "\n" + run.stderr)
+            self.assertIn("MAILBOX_INTERLEAVING_OK", run.stdout)
 
 
 if __name__ == "__main__":
