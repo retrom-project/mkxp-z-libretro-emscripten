@@ -1799,6 +1799,71 @@ assert_eq(call_editor(3, "EDITOR_SET", { "category" => "actors:1", "id" => "1:ex
 assert_eq([actor.hp_calls, actor.mp_calls, actor.tp_calls, actor.level_calls, actor.exp_calls], [1, 1, 1, 1, 1])
 assert_eq(actor.add_param_calls, 0, "HP/MP/TP/Level/Exp must not call add_param")
 
+# 13. Non-integer param_max, missing param_max, raising param_rate, Float param, and inverted bounds
+#     must degrade ONLY the unverifiable field(s) to read-only unsupported without fabricating bounds or crashing.
+class EdgeFormulaActor < Rgss3FormulaActor
+  def param_max(i)
+    return 999.0 if i == 2   # Float bound -> must NOT fall back to 999_999
+    return 0 if i == 3       # Inverted (min 1 > max 0)
+    super
+  end
+  def param_rate(i)
+    raise ArgumentError, "custom param_rate arity" if i == 4
+    super
+  end
+  def param(i)
+    return 50.7 if i == 5    # Float return -> non-standard
+    super
+  end
+end
+
+class NoBoundsActor
+  attr_reader :id, :name, :hp, :mp, :tp, :level, :exp, :add_param_calls
+  def initialize
+    @id = 4; @name = "NoBounds"; @hp = 50; @mp = 10; @tp = 0; @level = 1; @exp = 0
+    @plus = [0] * 8; @add_param_calls = 0
+  end
+  def mhp; 100; end; def mmp; 50; end; def max_tp; 100; end; def max_level; 99; end
+  def hp=(v); @hp = v; end; def mp=(v); @mp = v; end; def tp=(v); @tp = v; end
+  def change_level(v, _); @level = v; end; def change_exp(v, _); @exp = v; end
+  def param_base(_i); 50; end
+  def param_plus(i); @plus[i]; end
+  def param_rate(_i); 1.0; end
+  def param_buff_rate(_i); 1.0; end
+  def param(i); [[50 + @plus[i], 999].min, 1].max.to_i; end
+  def add_param(i, d); @add_param_calls += 1; @plus[i] += d; end
+end
+
+edge_actor = EdgeFormulaActor.new(
+  3, "Edge",
+  base:  [400, 50, 50, 50, 50, 50, 50, 50],
+  equip: [0] * 8, plus: [0] * 8, rates: [1.0] * 8, buffs: [0] * 8
+)
+nobounds_actor = NoBoundsActor.new
+$game_party = FakeParty.new([actor, custom_actor, edge_actor, nobounds_actor])
+
+edge_rows = call_editor(3, "EDITOR_ENTRIES", { "category" => "actors:3", "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(edge_rows["type"], "EDITOR_ENTRIES_RESULT", "raising param_rate must not crash actors listing")
+by_id = edge_rows["body"]["entries"].each_with_object({}) { |r, h| h[r["id"]] = r }
+assert_eq(by_id["3:atk"]["valueType"], "unsupported", "Float param_max must not fabricate 999999")
+assert_eq(by_id["3:def"]["valueType"], "unsupported", "inverted param_min > param_max must be unsupported")
+assert_eq(by_id["3:mat"]["valueType"], "unsupported", "raising param_rate must degrade to unsupported")
+assert_eq(by_id["3:mdf"]["valueType"], "unsupported", "Float param() return must be unsupported")
+assert_eq(by_id["3:agi"]["valueType"], "number", "unaffected standard param stays editable")
+assert_eq(by_id["3:agi"]["value"], 50)
+edge_actor.reset_counts!
+edge_bad = call_editor(3, "EDITOR_SET", { "category" => "actors:3", "id" => "3:atk", "value" => 5000 })
+assert_eq(edge_bad["type"], "ERROR")
+assert_eq(edge_bad["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+assert_eq(edge_actor.add_param_calls, 0)
+
+nb_rows = call_editor(3, "EDITOR_ENTRIES", { "category" => "actors:4", "query" => "atk", "offset" => 0, "limit" => 40 })
+assert_eq(nb_rows["body"]["entries"][0]["valueType"], "unsupported", "missing param_min/param_max must be unsupported")
+nb_bad = call_editor(3, "EDITOR_SET", { "category" => "actors:4", "id" => "4:atk", "value" => 5000 })
+assert_eq(nb_bad["type"], "ERROR")
+assert_eq(nb_bad["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+assert_eq(nobounds_actor.add_param_calls, 0)
+
 puts "VX_ACE_PARAM_OK"
 '''
         result = subprocess.run(

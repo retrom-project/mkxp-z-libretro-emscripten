@@ -1218,7 +1218,8 @@ module ::MkxpRuntimeEditor
 
     def rgss3_param_spec(actor, pid)
       return nil unless actor.respond_to?(:param_base) && actor.respond_to?(:param_plus) &&
-                        actor.respond_to?(:param_rate) && actor.respond_to?(:param_buff_rate)
+                        actor.respond_to?(:param_rate) && actor.respond_to?(:param_buff_rate) &&
+                        actor.respond_to?(:param_min) && actor.respond_to?(:param_max)
       base = actor.param_base(pid)
       plus = actor.param_plus(pid)
       rate = actor.param_rate(pid)
@@ -1226,13 +1227,15 @@ module ::MkxpRuntimeEditor
       return nil unless safe_num?(base) && safe_num?(plus) && safe_num?(rate) && safe_num?(buff)
       mul = rate * buff
       return nil unless safe_num?(mul)
-      pmin = actor.respond_to?(:param_min) && safe_int?(actor.param_min(pid)) ? actor.param_min(pid) : (pid == 1 ? 0 : 1)
-      pmax = actor.respond_to?(:param_max) && safe_int?(actor.param_max(pid)) ? actor.param_max(pid) : 999_999
-      return nil if pmax < pmin
-      actual = read_actor_field(actor, [:param, pid])
+      pmin = actor.param_min(pid)
+      pmax = actor.param_max(pid)
+      return nil unless safe_int?(pmin) && safe_int?(pmax) && pmax >= pmin
+      actual = actor.param(pid)
       return nil unless safe_int?(actual)
       return nil unless eval_rgss3_param(base, plus, 0, mul, pmin, pmax) == actual
       { base: base, plus: plus, mul: mul, pmin: pmin, pmax: pmax, actual: actual }
+    rescue Exception
+      nil
     end
 
     def solve_rgss3_param_delta(spec, target)
