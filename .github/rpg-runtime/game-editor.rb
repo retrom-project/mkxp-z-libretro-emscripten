@@ -9,6 +9,9 @@ module ::MkxpRuntimeEditor
   MAX_JSON_DEPTH = 32
   TOKEN_RE = /\A[a-z0-9:_-]{1,60}\z/
   SELF_SWITCH_KEYS = %w[A B C D].freeze
+  UNSUPPORTED_HASH_KEY_LABEL = "不支持的键".freeze
+  OBJ_INSTANCE_OF = ::Kernel.instance_method(:instance_of?)
+  OBJ_FROZEN = ::Kernel.instance_method(:frozen?)
 
   CATEGORIES = [
     ["gold", "金币"],
@@ -409,12 +412,32 @@ module ::MkxpRuntimeEditor
       @rgss_ver == 1 ? "rxdata" : @rgss_ver == 2 ? "rvdata" : "rvdata2"
     end
 
+    def plain_nil?(val)
+      nil.equal?(val)
+    end
+
+    def plain_bool?(val)
+      true.equal?(val) || false.equal?(val)
+    end
+
+    def plain_string?(val)
+      ::String === val && OBJ_INSTANCE_OF.bind_call(val, ::String)
+    end
+
+    def plain_array?(val)
+      ::Array === val && OBJ_INSTANCE_OF.bind_call(val, ::Array)
+    end
+
+    def plain_hash?(val)
+      ::Hash === val && OBJ_INSTANCE_OF.bind_call(val, ::Hash)
+    end
+
     def safe_int?(val)
-      val.is_a?(Integer) && val.abs <= MAX_SAFE_INTEGER
+      ::Integer === val && val.abs <= MAX_SAFE_INTEGER
     end
 
     def safe_num?(val)
-      (val.is_a?(Integer) || (val.is_a?(Float) && val.finite?)) && val.abs <= MAX_SAFE_INTEGER
+      (::Integer === val || (::Float === val && val.finite?)) && val.abs <= MAX_SAFE_INTEGER
     end
 
     def utf16_length(str)
@@ -436,7 +459,7 @@ module ::MkxpRuntimeEditor
     end
 
     def valid_utf8_string?(val)
-      return false unless val.is_a?(String)
+      return false unless plain_string?(val)
       if val.encoding == Encoding::UTF_8
         val.valid_encoding? && utf16_length(val) <= 500
       elsif val.encoding == Encoding::ASCII_8BIT
@@ -448,6 +471,13 @@ module ::MkxpRuntimeEditor
       end
     rescue Exception
       false
+    end
+
+    def variable_scalar_kind(val)
+      return :number if safe_num?(val)
+      return :boolean if plain_bool?(val)
+      return :text if valid_utf8_string?(val)
+      nil
     end
 
     def normalize_text(val)
@@ -489,7 +519,7 @@ module ::MkxpRuntimeEditor
         h["max"] = max unless max.nil?
         h["step"] = step unless step.nil?
         h
-      elsif value == true || value == false
+      elsif plain_bool?(value)
         { "id" => id, "label" => name, "value" => value, "valueType" => "boolean" }
       elsif valid_utf8_string?(value)
         { "id" => id, "label" => name, "value" => normalize_text(value), "valueType" => "text" }
@@ -683,7 +713,7 @@ module ::MkxpRuntimeEditor
     end
 
     def collection?(val)
-      val.instance_of?(Array) || val.instance_of?(Hash)
+      plain_array?(val) || plain_hash?(val)
     end
 
     def describe_variable(id, label, value, depth, read_only: false, unsupported_key: false)
@@ -691,11 +721,11 @@ module ::MkxpRuntimeEditor
       if unsupported_key
         return { "id" => id, "label" => name, "value" => nil, "valueType" => "unsupported" }
       end
-      if value.nil?
+      if plain_nil?(value)
         return { "id" => id, "label" => name, "value" => nil, "valueType" => "null" }
       end
       if collection?(value) && depth < MAX_VAR_DEPTH
-        kind_label = value.instance_of?(Array) ? "数组" : "对象"
+        kind_label = plain_array?(value) ? "数组" : "对象"
         return {
           "id" => id,
           "label" => name,
@@ -707,8 +737,9 @@ module ::MkxpRuntimeEditor
       if read_only
         return { "id" => id, "label" => name, "value" => nil, "valueType" => "unsupported" }
       end
-      if safe_num?(value)
-        return {
+      case variable_scalar_kind(value)
+      when :number
+        {
           "id" => id,
           "label" => name,
           "value" => value,
@@ -717,14 +748,13 @@ module ::MkxpRuntimeEditor
           "max" => MAX_SAFE_INTEGER,
           "step" => "any"
         }
+      when :boolean
+        { "id" => id, "label" => name, "value" => value, "valueType" => "boolean" }
+      when :text
+        { "id" => id, "label" => name, "value" => normalize_text(value), "valueType" => "text" }
+      else
+        { "id" => id, "label" => name, "value" => nil, "valueType" => "unsupported" }
       end
-      if value == true || value == false
-        return { "id" => id, "label" => name, "value" => value, "valueType" => "boolean" }
-      end
-      if valid_utf8_string?(value)
-        return { "id" => id, "label" => name, "value" => normalize_text(value), "valueType" => "text" }
-      end
-      { "id" => id, "label" => name, "value" => nil, "valueType" => "unsupported" }
     end
 
     def register_var_path(root, steps, category, label)
@@ -750,10 +780,10 @@ module ::MkxpRuntimeEditor
       val = root_val
       steps.each do |kind, key|
         if kind == :array
-          raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless val.instance_of?(Array) && key.is_a?(Integer) && key >= 0 && key < val.length
+          raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless plain_array?(val) && ::Integer === key && key >= 0 && key < val.length
           val = val[key]
         elsif kind == :hash
-          raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless val.instance_of?(Hash) && val.key?(key)
+          raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless plain_hash?(val) && val.key?(key)
           val = val[key]
         else
           raise EditorError.new("RPG_GAME_EDITOR_INVALID")
@@ -767,12 +797,12 @@ module ::MkxpRuntimeEditor
       kind, key = steps[0]
       tail = steps[1..-1]
       if kind == :array
-        raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless current.instance_of?(Array) && !current.frozen? && key.is_a?(Integer) && key >= 0 && key < current.length
+        raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless plain_array?(current) && !OBJ_FROZEN.bind_call(current) && ::Integer === key && key >= 0 && key < current.length
         copy = current.dup
         copy[key] = replace_var_path(copy[key], tail, new_value)
         copy
       elsif kind == :hash
-        raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless current.instance_of?(Hash) && !current.frozen? && current.key?(key)
+        raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless plain_hash?(current) && !OBJ_FROZEN.bind_call(current) && current.key?(key)
         copy = current.dup
         copy[key] = replace_var_path(copy[key], tail, new_value)
         copy
@@ -782,9 +812,8 @@ module ::MkxpRuntimeEditor
     end
 
     def valid_variable_write?(current, new_value)
-      (safe_num?(current) && safe_num?(new_value)) ||
-        ((current == true || current == false) && (new_value == true || new_value == false)) ||
-        (valid_utf8_string?(current) && valid_utf8_string?(new_value))
+      kind = variable_scalar_kind(current)
+      !kind.nil? && kind == variable_scalar_kind(new_value)
     end
 
     def variable_root_rows
@@ -802,36 +831,40 @@ module ::MkxpRuntimeEditor
 
     def path_ancestor_frozen?(root_val, steps)
       val = root_val
-      return true if val.frozen?
+      return true unless collection?(val)
+      return true if OBJ_FROZEN.bind_call(val)
       steps.each do |kind, key|
         if kind == :array
-          return true unless val.instance_of?(Array) && key.is_a?(Integer) && key >= 0 && key < val.length
+          return true unless plain_array?(val) && ::Integer === key && key >= 0 && key < val.length
           val = val[key]
         elsif kind == :hash
-          return true unless val.instance_of?(Hash) && val.key?(key)
+          return true unless plain_hash?(val) && val.key?(key)
           val = val[key]
         else
           return true
         end
-        return true if val.frozen?
+        return true unless collection?(val)
+        return true if OBJ_FROZEN.bind_call(val)
       end
       false
     end
 
     def hash_key_info(key)
-      if key.is_a?(String)
+      if plain_string?(key)
         if valid_utf8_string?(key)
           norm = normalize_text(key)
-          [norm.empty? ? '""' : norm, true]
+          [norm.empty? ? '""' : norm, norm, true]
         else
-          [make_label(safe_utf8(key), '""', 160), false]
+          [UNSUPPORTED_HASH_KEY_LABEL, UNSUPPORTED_HASH_KEY_LABEL, false]
         end
-      elsif key.is_a?(Symbol)
-        [":#{safe_utf8(key.to_s)}", true]
+      elsif ::Symbol === key
+        raw = safe_utf8(key.to_s)
+        [":#{raw}", raw, true]
       elsif safe_int?(key)
-        [key.to_s, true]
+        text = key.to_s
+        [text, text, true]
       else
-        [safe_utf8(key.class.name.to_s), false]
+        [UNSUPPORTED_HASH_KEY_LABEL, UNSUPPORTED_HASH_KEY_LABEL, false]
       end
     end
 
@@ -844,7 +877,7 @@ module ::MkxpRuntimeEditor
       raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless collection?(container)
       frozen = path_ancestor_frozen?(root_val, parent[:steps])
       rows = []
-      if container.instance_of?(Array)
+      if plain_array?(container)
         indices = (0...container.length).select do |idx|
           query.empty? || idx.to_s.include?(query) || "[#{idx}]".include?(query)
         end
@@ -859,20 +892,23 @@ module ::MkxpRuntimeEditor
         { "entries" => page["entries"], "nextOffset" => next_off < indices.length ? next_off : nil }
       else
         entries = []
-        container.each_key.with_index do |k, raw_idx|
-          lbl, supported_key = hash_key_info(k)
-          key_text = k.is_a?(String) ? safe_utf8(k) : k.to_s
-          next unless query.empty? || lbl.downcase.include?(query) || safe_utf8(key_text).downcase.include?(query)
-          entries << [k, lbl, supported_key, raw_idx]
+        raw_idx = 0
+        container.each do |k, v|
+          lbl, search_text, supported_key = hash_key_info(k)
+          display_lbl = make_label(lbl, UNSUPPORTED_HASH_KEY_LABEL, 160)
+          if query.empty? || display_lbl.downcase.include?(query) || search_text.downcase.include?(query)
+            entries << [k, v, display_lbl, supported_key, raw_idx]
+          end
+          raw_idx += 1
         end
-        entries[offset, limit].to_a.each do |k, lbl, supported_key, raw_idx|
+        entries[offset, limit].to_a.each do |k, v, display_lbl, supported_key, idx|
           if supported_key
             steps = parent[:steps] + [[:hash, k]]
-            id = register_var_path(parent[:root], steps, category, lbl)
-            rows << describe_variable(id, lbl, container[k], steps.length, read_only: frozen)
+            id = register_var_path(parent[:root], steps, category, display_lbl)
+            rows << describe_variable(id, display_lbl, v, steps.length, read_only: frozen)
           else
-            id = "#{parent[:root]}:u#{raw_idx}"
-            rows << describe_variable(id, lbl, container[k], parent[:steps].length + 1, read_only: true, unsupported_key: true)
+            id = "#{parent[:root]}:u#{idx}"
+            rows << describe_variable(id, display_lbl, nil, parent[:steps].length + 1, read_only: true, unsupported_key: true)
           end
         end
         page = page_items(rows, 0, limit, "entries")
@@ -888,7 +924,7 @@ module ::MkxpRuntimeEditor
       root_val = $game_variables[path[:root]]
       current = read_var_path(root_val, path[:steps])
       raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless valid_variable_write?(current, value)
-      write_val = current.is_a?(String) ? encode_variable_string(current, value) : value
+      write_val = plain_string?(current) ? encode_variable_string(current, value) : value
       replacement = replace_var_path(root_val, path[:steps], write_val)
       $game_variables[path[:root]] = replacement
       mark_map_refresh
@@ -1248,7 +1284,7 @@ module ::MkxpRuntimeEditor
         raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless safe_int?(value) &&
           (entry["min"].nil? || value >= entry["min"]) && (entry["max"].nil? || value <= entry["max"])
       when "boolean"
-        raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless value == true || value == false
+        raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless plain_bool?(value)
       when "text"
         raise EditorError.new("RPG_GAME_EDITOR_INVALID") unless valid_utf8_string?(value)
       else
@@ -1493,7 +1529,7 @@ module ::MkxpRuntimeEditor
       key = body["key"]
       value = body["value"]
       unless map_info_for(map_id) && event_id.is_a?(Integer) && event_id > 0 &&
-             SELF_SWITCH_KEYS.include?(key) && (value == true || value == false) &&
+             SELF_SWITCH_KEYS.include?(key) && plain_bool?(value) &&
              $game_self_switches && $game_self_switches.respond_to?(:[]=)
         raise EditorError.new("RPG_GAME_EDITOR_INVALID")
       end

@@ -749,6 +749,276 @@ puts "REGRESSIONS_OK"
         self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
         self.assertIn("REGRESSIONS_OK", result.stdout)
 
+    def test_ruby_editor_custom_objects_and_hash_keys_are_readonly_and_safe(self) -> None:
+        script_path = RECIPE / "game-editor.rb"
+        harness = r'''
+require "json"
+load ARGV[0]
+
+def assert_eq(actual, expected, msg = "")
+  raise "ASSERT_EQ FAILED #{msg}: expected #{expected.inspect}, got #{actual.inspect}" unless actual == expected
+end
+
+def call_editor(ver, type, body = {})
+  JSON.parse(MkxpRuntimeEditor.dispatch(JSON.generate({ "type" => type, "body" => body }), ver))
+end
+
+FakeSystem = Struct.new(:variables, :switches)
+class CountingVars
+  attr_reader :set_calls
+  def initialize
+    @d = []
+    @set_calls = 0
+  end
+  def reset_counts!
+    @set_calls = 0
+  end
+  def [](i)
+    @d[i].nil? ? 0 : @d[i]
+  end
+  def []=(i, v)
+    @set_calls += 1
+    @d[i] = v
+  end
+  def raw_set(i, v)
+    @d[i] = v
+  end
+end
+class FakeSw; def initialize; @d = []; end; def [](i); @d[i] || false; end; def []=(i, v); @d[i] = v; end; end
+class FakeMap; attr_accessor :need_refresh; def initialize(id); @id = id; end; def map_id; @id; end; end
+class FakeParty; def members; []; end; def all_members; []; end; end
+
+class GameString < String
+  attr_reader :tag
+  def initialize(str, tag)
+    super(str)
+    @tag = tag
+  end
+end
+
+class EqTrap
+  attr_reader :eq_calls
+  def initialize(mode)
+    @mode = mode
+    @eq_calls = 0
+  end
+  def ==(_other)
+    @eq_calls += 1
+    raise "custom == must not be called" if @mode == :raise
+    true
+  end
+end
+
+class BadHashKey
+  attr_reader :to_s_calls, :inspect_calls, :hash_calls, :eql_calls
+  def initialize
+    @armed = false
+    @to_s_calls = 0
+    @inspect_calls = 0
+    @hash_calls = 0
+    @eql_calls = 0
+  end
+  def arm!
+    @armed = true
+    @to_s_calls = 0
+    @inspect_calls = 0
+    @hash_calls = 0
+    @eql_calls = 0
+  end
+  def to_s
+    @to_s_calls += 1
+    raise "BadHashKey#to_s exploded"
+  end
+  def inspect
+    @inspect_calls += 1
+    raise "BadHashKey#inspect exploded"
+  end
+  def hash
+    @hash_calls += 1 if @armed
+    12345
+  end
+  def eql?(other)
+    @eql_calls += 1 if @armed
+    equal?(other)
+  end
+end
+
+$data_system = FakeSystem.new([
+  "", "TopGS", "ArrGS", "HashGS", "SwapHash", "SwapTop",
+  "EqRaise", "EqTrue", "CustomKeyHash", "PlainUtf8", "PlainSjis", "PlainBool", "PlainNum"
+], [""])
+$game_variables = CountingVars.new
+$game_switches = FakeSw.new
+$game_map = FakeMap.new(1)
+$game_party = FakeParty.new
+
+# 1. Top-level and nested GameString must be read-only and never overwritten
+top_gs = GameString.new("hero_title", :top_state)
+arr_gs = GameString.new("arr_secret", :arr_state)
+hash_gs = GameString.new("hash_secret", :hash_state)
+$game_variables.raw_set(1, top_gs)
+$game_variables.raw_set(2, [arr_gs, "plain_arr"])
+$game_variables.raw_set(3, { "gs" => hash_gs, "plain" => "plain_hash" })
+
+top_list = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables", "query" => "TopGS", "offset" => 0, "limit" => 40 })
+assert_eq(top_list["body"]["entries"][0]["valueType"], "unsupported", "top-level GameString must be unsupported")
+assert_eq(top_list["body"]["entries"][0]["value"], nil, "top-level GameString value must be nil")
+
+$game_variables.reset_counts!
+top_err = call_editor(3, "EDITOR_SET", { "category" => "variables", "id" => "1", "value" => "new_text" })
+assert_eq(top_err["type"], "ERROR", "top-level GameString write must fail")
+assert_eq(top_err["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+assert_eq($game_variables.set_calls, 0, "top-level GameString write must not call setter")
+assert_eq($game_variables[1].equal?(top_gs), true, "top-level GameString identity preserved")
+assert_eq($game_variables[1].class, GameString, "top-level GameString class preserved")
+assert_eq($game_variables[1].tag, :top_state, "top-level GameString ivar preserved")
+
+arr_list = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:2", "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(arr_list["body"]["entries"][0]["valueType"], "unsupported", "nested array GameString must be unsupported")
+assert_eq(arr_list["body"]["entries"][1]["valueType"], "text", "sibling plain string in array must be editable")
+$game_variables.reset_counts!
+arr_err = call_editor(3, "EDITOR_SET", { "category" => "variables:2", "id" => arr_list["body"]["entries"][0]["id"], "value" => "x" })
+assert_eq(arr_err["type"], "ERROR")
+assert_eq(arr_err["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+assert_eq($game_variables.set_calls, 0, "nested array GameString write must not call setter")
+assert_eq($game_variables[2][0].equal?(arr_gs), true)
+assert_eq($game_variables[2][0].tag, :arr_state)
+arr_ok = call_editor(3, "EDITOR_SET", { "category" => "variables:2", "id" => arr_list["body"]["entries"][1]["id"], "value" => "edited_arr" })
+assert_eq(arr_ok["body"]["entry"]["value"], "edited_arr")
+assert_eq($game_variables[2][0].equal?(arr_gs), true, "editing sibling preserves GameString identity")
+assert_eq($game_variables[2][0].tag, :arr_state)
+
+hash_list = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:3", "query" => "", "offset" => 0, "limit" => 40 })
+gs_row = hash_list["body"]["entries"].find { |e| e["label"] == "gs" }
+plain_row = hash_list["body"]["entries"].find { |e| e["label"] == "plain" }
+assert_eq(gs_row["valueType"], "unsupported", "nested hash GameString must be unsupported")
+assert_eq(plain_row["valueType"], "text", "sibling plain string in hash must be editable")
+$game_variables.reset_counts!
+hash_err = call_editor(3, "EDITOR_SET", { "category" => "variables:3", "id" => gs_row["id"], "value" => "x" })
+assert_eq(hash_err["type"], "ERROR")
+assert_eq(hash_err["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+assert_eq($game_variables.set_calls, 0, "nested hash GameString write must not call setter")
+assert_eq($game_variables[3]["gs"].equal?(hash_gs), true)
+assert_eq($game_variables[3]["gs"].tag, :hash_state)
+hash_ok = call_editor(3, "EDITOR_SET", { "category" => "variables:3", "id" => plain_row["id"], "value" => "edited_hash" })
+assert_eq(hash_ok["body"]["entry"]["value"], "edited_hash")
+assert_eq($game_variables[3]["gs"].equal?(hash_gs), true)
+
+# 2. Listed as plain String, swapped to GameString by game before EDITOR_SET
+$game_variables.raw_set(4, { "slot" => "plain_before" })
+$game_variables.raw_set(5, "plain_top")
+swap_hash_list = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:4", "query" => "", "offset" => 0, "limit" => 40 })
+slot_row = swap_hash_list["body"]["entries"][0]
+assert_eq(slot_row["valueType"], "text")
+swapped_nested = GameString.new("plain_before", :swapped_nested)
+swapped_top = GameString.new("plain_top", :swapped_top)
+$game_variables.raw_set(4, { "slot" => swapped_nested })
+$game_variables.raw_set(5, swapped_top)
+$game_variables.reset_counts!
+sw_err1 = call_editor(3, "EDITOR_SET", { "category" => "variables:4", "id" => slot_row["id"], "value" => "after" })
+assert_eq(sw_err1["type"], "ERROR")
+assert_eq(sw_err1["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+assert_eq($game_variables.set_calls, 0, "swapped nested GameString must not call setter")
+assert_eq($game_variables[4]["slot"].equal?(swapped_nested), true)
+assert_eq($game_variables[4]["slot"].tag, :swapped_nested)
+sw_err2 = call_editor(3, "EDITOR_SET", { "category" => "variables", "id" => "5", "value" => "after" })
+assert_eq(sw_err2["type"], "ERROR")
+assert_eq(sw_err2["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+assert_eq($game_variables.set_calls, 0, "swapped top GameString must not call setter")
+assert_eq($game_variables[5].equal?(swapped_top), true)
+assert_eq($game_variables[5].tag, :swapped_top)
+
+# 3. Unknown objects with custom == must never have == invoked during boolean checks
+eq_raise = EqTrap.new(:raise)
+eq_true = EqTrap.new(:true)
+$game_variables.raw_set(6, eq_raise)
+$game_variables.raw_set(7, eq_true)
+eq_list = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables", "query" => "Eq", "offset" => 0, "limit" => 40 })
+assert_eq(eq_list["body"]["entries"].map { |e| e["valueType"] }, ["unsupported", "unsupported"], "EqTrap must be unsupported")
+assert_eq(eq_raise.eq_calls, 0, "must not call == on unknown object (raise)")
+assert_eq(eq_true.eq_calls, 0, "must not call == on unknown object (true)")
+$game_variables.reset_counts!
+eq_set = call_editor(3, "EDITOR_SET", { "category" => "variables", "id" => "7", "value" => false })
+assert_eq(eq_set["type"], "ERROR")
+assert_eq(eq_set["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+assert_eq(eq_true.eq_calls, 0, "setter must not call == on unknown object")
+assert_eq($game_variables.set_calls, 0)
+
+# 4. Hash with custom key (whose to_s/inspect explode) + GameString key + ordinary keys
+bad_key = BadHashKey.new
+gs_key = GameString.new("gs_key", :key_state)
+mixed_hash = { bad_key => "hidden", "alpha" => 10, gs_key => 20, :beta => true, 7 => "seven" }
+bad_key.arm!
+$game_variables.raw_set(8, mixed_hash)
+
+# Paginate all entries with empty query (limit 2)
+all_rows = []
+offset = 0
+loop do
+  page = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:8", "query" => "", "offset" => offset, "limit" => 2 })
+  assert_eq(page["type"], "EDITOR_ENTRIES_RESULT", "hash page at offset #{offset} must succeed")
+  all_rows.concat(page["body"]["entries"])
+  offset = page["body"]["nextOffset"]
+  break if offset.nil?
+end
+assert_eq(all_rows.length, 5, "all 5 hash entries paginated cleanly")
+assert_eq(all_rows[0]["valueType"], "unsupported", "custom key row must be unsupported")
+assert_eq(all_rows[2]["valueType"], "unsupported", "GameString key row must be unsupported")
+assert_eq(all_rows[1]["label"], "alpha")
+assert_eq(all_rows[3]["label"], ":beta")
+assert_eq(all_rows[4]["label"], "7")
+assert_eq(bad_key.to_s_calls, 0, "bad_key.to_s must never be called")
+assert_eq(bad_key.inspect_calls, 0, "bad_key.inspect must never be called")
+assert_eq(bad_key.hash_calls, 0, "must not re-lookup bad_key in hash")
+assert_eq(bad_key.eql_calls, 0, "must not re-lookup bad_key in hash")
+
+# Reject write to unsupported custom key row
+$game_variables.reset_counts!
+bad_key_write = call_editor(3, "EDITOR_SET", { "category" => "variables:8", "id" => all_rows[0]["id"], "value" => "x" })
+assert_eq(bad_key_write["type"], "ERROR")
+assert_eq(bad_key_write["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+assert_eq($game_variables.set_calls, 0)
+
+# Search ordinary key succeeds without touching bad_key formatting/hash methods
+search_alpha = call_editor(3, "EDITOR_ENTRIES", { "category" => "variables:8", "query" => "alpha", "offset" => 0, "limit" => 40 })
+assert_eq(search_alpha["body"]["entries"].length, 1)
+assert_eq(search_alpha["body"]["entries"][0]["label"], "alpha")
+assert_eq(bad_key.to_s_calls, 0, "search must not call bad_key.to_s")
+assert_eq(bad_key.inspect_calls, 0, "search must not call bad_key.inspect")
+
+# Edit ordinary key on same hash succeeds and preserves custom key entry
+alpha_edit = call_editor(3, "EDITOR_SET", { "category" => "variables:8", "id" => search_alpha["body"]["entries"][0]["id"], "value" => 42 })
+assert_eq(alpha_edit["body"]["entry"]["value"], 42)
+assert_eq($game_variables[8]["alpha"], 42)
+assert_eq($game_variables[8].keys.any? { |k| k.equal?(bad_key) }, true, "custom key preserved in hash")
+assert_eq(bad_key.to_s_calls, 0)
+assert_eq(bad_key.inspect_calls, 0)
+
+# 5. Ordinary UTF-8, Windows_31J, boolean, and numeric variables remain editable
+$game_variables.raw_set(9, "你好")
+$game_variables.raw_set(10, "勇者".encode(Encoding::Windows_31J))
+$game_variables.raw_set(11, true)
+$game_variables.raw_set(12, 3.5)
+r9 = call_editor(3, "EDITOR_SET", { "category" => "variables", "id" => "9", "value" => "世界" })
+assert_eq(r9["body"]["entry"]["value"], "世界")
+assert_eq($game_variables[9].class, String)
+r10 = call_editor(1, "EDITOR_SET", { "category" => "variables", "id" => "10", "value" => "魔王" })
+assert_eq(r10["body"]["entry"]["value"], "魔王")
+assert_eq($game_variables[10].encoding, Encoding::Windows_31J)
+r11 = call_editor(3, "EDITOR_SET", { "category" => "variables", "id" => "11", "value" => false })
+assert_eq(r11["body"]["entry"]["value"], false)
+r12 = call_editor(3, "EDITOR_SET", { "category" => "variables", "id" => "12", "value" => -12.25 })
+assert_eq(r12["body"]["entry"]["value"], -12.25)
+
+puts "CUSTOM_OBJECTS_OK"
+'''
+        result = subprocess.run(
+            ["ruby", "-e", harness, str(script_path)],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
+        self.assertIn("CUSTOM_OBJECTS_OK", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
