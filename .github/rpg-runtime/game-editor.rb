@@ -596,7 +596,7 @@ module ::MkxpRuntimeEditor
       party = $game_party
       if party.respond_to?(:max_gold)
         val = party.max_gold
-        return val if safe_int?(val) && val > 0
+        return val if safe_int?(val) && val >= 0
       end
       9_999_999
     end
@@ -627,7 +627,7 @@ module ::MkxpRuntimeEditor
       party = $game_party
       if @rgss_ver >= 2 && party.respond_to?(:max_item_number)
         val = party.max_item_number(item)
-        return val if safe_int?(val) && val > 0
+        return val if safe_int?(val) && val >= 0
       end
       99
     end

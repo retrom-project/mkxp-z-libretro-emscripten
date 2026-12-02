@@ -724,6 +724,22 @@ xp_title_err = call_editor(1, "EDITOR_ENTRIES", { "category" => "gold", "query" 
 assert_eq(xp_title_err["type"], "ERROR", "$scene Scene_Title must be not ready")
 assert_eq(xp_title_err["body"]["code"], "RPG_GAME_EDITOR_NOT_READY")
 
+# 8. Custom zero carry limits (e.g. equipped unique items where max_item_number returns 0) are honored instead of falling back to 99
+SceneManager.scene = Object.new
+$scene = Object.new
+class ZeroCapParty < TwoArgGainParty
+  def max_gold; 0; end
+  def max_item_number(_item); 0; end
+end
+$game_party = ZeroCapParty.new([FloatTpActor.new])
+zero_gold = call_editor(3, "EDITOR_ENTRIES", { "category" => "gold", "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(zero_gold["body"]["entries"][0]["max"], 0, "max_gold == 0 must not fall back")
+zero_items = call_editor(3, "EDITOR_ENTRIES", { "category" => "items", "query" => "", "offset" => 0, "limit" => 40 })
+assert_eq(zero_items["body"]["entries"][0]["max"], 0, "max_item_number == 0 must not fall back to 99")
+zero_reject = call_editor(3, "EDITOR_SET", { "category" => "items", "id" => "1", "value" => 1 })
+assert_eq(zero_reject["type"], "ERROR", "writing > 0 to 0-cap item must fail validation")
+assert_eq(zero_reject["body"]["code"], "RPG_GAME_EDITOR_INVALID")
+
 puts "REGRESSIONS_OK"
 '''
         result = subprocess.run(
