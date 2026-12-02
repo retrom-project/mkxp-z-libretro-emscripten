@@ -205,11 +205,12 @@ def patch_binding_util_cpp(source: str, script_bytes: bytes) -> str:
         "        sb().in_editor_call = false;\n"
         "        {\n"
         "            const uint32_t finished_seq = claimed_seq;\n"
-        "            claimed_seq = 0;\n"
         "            if (SANDBOX_SLOT(2) == 0) {\n"
+        "                claimed_seq = 0;\n"
         '                runtime_editor_finish_seq(finished_seq, "", 0, false);\n'
         "            } else {\n"
         "                const struct sandbox_str_guard text = sb()->str(SANDBOX_SLOT(1), SANDBOX_SLOT(2));\n"
+        "                claimed_seq = 0;\n"
         "                runtime_editor_finish_seq(finished_seq, (const char *)text, (uint32_t)SANDBOX_SLOT(2), true);\n"
         "            }\n"
         "        }\n"

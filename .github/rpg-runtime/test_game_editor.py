@@ -1936,7 +1936,7 @@ puts "VX_ACE_PARAM_OK"
             binary = work / "test-mailbox"
             compiled = subprocess.run(
                 [
-                    "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                    "c++", "-std=c++17", "-pthread", "-Wall", "-Wextra", "-Werror",
                     "-I", str(work), "-I", str(RECIPE),
                     str(RECIPE / "test-game-editor-mailbox.cpp"), str(status_obj),
                     "-o", str(binary),

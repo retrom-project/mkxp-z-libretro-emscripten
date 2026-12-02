@@ -2,6 +2,7 @@
 #define __EMSCRIPTEN__ 1
 #define MKXPZ_HAVE_SYNTAX_TRANSFORM_PATCHES 1
 
+#include <atomic>
 #include <boost/asio/coroutine.hpp>
 #include <boost/optional.hpp>
 #include <cassert>
@@ -11,6 +12,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -352,6 +354,132 @@ int main() {
         read_reply().find("RPG_GAME_EDITOR_UNAVAILABLE") == std::string::npos) {
         std::fprintf(stderr, "FAIL_CASE_6C: poll termination did not abort unfinished request and deinit\n");
         return 8;
+    }
+
+    // 7. Mid-execution yield inside mkxp_runtime_poll_editor(): A yields while EDITOR_RUNNING;
+    //    poll tail must NOT abort running A; next poll resumes A, JS submits B before poll returns,
+    //    and B survives and executes once.
+    reset_env();
+    assert(runtime_editor_submit("{\"req\":\"A7\"}") == 1);
+    g_yield_before_rb_rescue2 = true;
+    {
+        _sandbox_yield_run_editor coro_a7;
+        g_run_hook = [&]() -> boost::optional<bool> {
+            coro_a7();
+            if (coro_a7.is_complete()) {
+                coro_a7.end();
+                assert(runtime_editor_poll() == 1);
+                assert(read_reply() == "{\"reply\":{\"req\":\"A7\"}}");
+                runtime_editor_reset();
+                assert(runtime_editor_submit("{\"req\":\"B7\"}") == 1);
+            }
+            return boost::none;
+        };
+        mkxp_runtime_poll_editor();
+        if (!runtime_editor_is_running() || runtime_editor_poll() != 0 || coro_a7.is_complete()) {
+            std::fprintf(stderr, "FAIL_CASE_7A: poll tail aborted mid-yield running request A7\n");
+            return 9;
+        }
+        mkxp_runtime_poll_editor();
+        if (!coro_a7.is_complete() || runtime_editor_poll() != 0 || !runtime_editor_has_pending()) {
+            std::fprintf(stderr, "FAIL_CASE_7B: resumed A7 or newly arrived B7 corrupted\n");
+            return 10;
+        }
+    }
+    g_run_hook = [&]() -> boost::optional<bool> {
+        _sandbox_yield_run_editor coro_b7;
+        coro_b7();
+        coro_b7.end();
+        return boost::none;
+    };
+    mkxp_runtime_poll_editor();
+    assert(runtime_editor_poll() == 1);
+    assert(read_reply() == "{\"reply\":{\"req\":\"B7\"}}");
+    assert(g_exec_counts["{\"req\":\"A7\"}"] == 1);
+    assert(g_exec_counts["{\"req\":\"B7\"}"] == 1);
+
+    // 8. Unready sandbox (frame_count == 0 or !at_editor_safepoint) returns NOT_READY cleanly;
+    //    running request with missing sandbox aborts cleanly.
+    reset_env();
+    frame_count = 0;
+    assert(runtime_editor_submit("{\"req\":\"EARLY\"}") == 1);
+    mkxp_runtime_poll_editor();
+    if (runtime_editor_poll() != 1 || read_reply().find("RPG_GAME_EDITOR_NOT_READY") == std::string::npos) {
+        std::fprintf(stderr, "FAIL_CASE_8A: frame_count==0 did not return NOT_READY\n");
+        return 11;
+    }
+    runtime_editor_reset();
+    frame_count = 1;
+    sb().at_editor_safepoint = false;
+    assert(runtime_editor_submit("{\"req\":\"NOSAFE\"}") == 1);
+    mkxp_runtime_poll_editor();
+    if (runtime_editor_poll() != 1 || read_reply().find("RPG_GAME_EDITOR_NOT_READY") == std::string::npos) {
+        std::fprintf(stderr, "FAIL_CASE_8B: !at_editor_safepoint did not return NOT_READY\n");
+        return 12;
+    }
+    runtime_editor_reset();
+    assert(runtime_editor_submit("{\"req\":\"ORPHAN\"}") == 1);
+    assert(runtime_editor_claim_seq() != 0);
+    mkxp_retro::sandbox.reset();
+    mkxp_runtime_poll_editor();
+    if (runtime_editor_poll() != -1 || runtime_editor_is_running() ||
+        read_reply().find("RPG_GAME_EDITOR_UNAVAILABLE") == std::string::npos) {
+        std::fprintf(stderr, "FAIL_CASE_8C: running request with absent sandbox was not aborted\n");
+        return 13;
+    }
+
+    // 9. Real two-thread concurrent stress test across 2,000 back-to-back requests with deliberate
+    //    thread yields between coroutine finish, coro.end(), and poll tail cleanup.
+    reset_env();
+    constexpr int kStressRequests = 2000;
+    std::atomic<bool> producer_done{false};
+    std::atomic<int> stress_error{0};
+    g_run_hook = [&]() -> boost::optional<bool> {
+        _sandbox_yield_run_editor coro;
+        coro();
+        if (coro.is_complete()) {
+            std::this_thread::yield();
+            coro.end();
+            std::this_thread::yield();
+        }
+        return boost::none;
+    };
+    std::thread core_worker([&]() {
+        while (!producer_done.load(std::memory_order_acquire) ||
+               runtime_editor_has_pending() || runtime_editor_is_running()) {
+            if (runtime_editor_has_pending() || runtime_editor_is_running()) {
+                mkxp_runtime_poll_editor();
+            } else {
+                std::this_thread::yield();
+            }
+        }
+    });
+    for (int i = 0; i < kStressRequests; ++i) {
+        const std::string req = std::string("{\"id\":") + std::to_string(i) + "}";
+        const std::string expected = std::string("{\"reply\":") + req + "}";
+        while (runtime_editor_submit(req.c_str()) != 1) {
+            std::this_thread::yield();
+        }
+        int poll = 0;
+        while ((poll = runtime_editor_poll()) == 0) {
+            std::this_thread::yield();
+        }
+        const std::string got = read_reply();
+        if (poll != 1 || got != expected) {
+            std::fprintf(stderr, "FAIL_CASE_9: iter=%d poll=%d expected=%s got=%s\n",
+                         i, poll, expected.c_str(), got.c_str());
+            stress_error.store(14, std::memory_order_release);
+            break;
+        }
+        // Alternate explicit reset vs direct re-submit from EDITOR_DONE
+        if ((i & 1) == 0) {
+            runtime_editor_reset();
+        }
+    }
+    producer_done.store(true, std::memory_order_release);
+    core_worker.join();
+    if (stress_error.load(std::memory_order_acquire) != 0) {
+        return stress_error.load(std::memory_order_acquire);
     }
 
     std::puts("MAILBOX_INTERLEAVING_OK");
