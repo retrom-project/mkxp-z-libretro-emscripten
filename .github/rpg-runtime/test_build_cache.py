@@ -43,6 +43,35 @@ class BuildCacheTests(unittest.TestCase):
             (recipe / "build-web.sh").write_text(script.replace("compile stage1", "new stage1 flags"))
             self.assertNotEqual(cache.stage1_key(root), original)
 
+    def test_core_key_tracks_game_editor_patch_and_script(self):
+        cache = module()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "mkxp-z").mkdir()
+            (root / "mkxp-z/ruby.c").write_bytes(b"input")
+            recipe = root / ".github/rpg-runtime"
+            recipe.mkdir(parents=True)
+            for name in ("patch-runtime.py", "mkxp-deterministic-bindings.patch", "patch-ruby.py",
+                         "ruby-try-catch-unwind.patch", "patch-build-memory.py", "patch-startup.py",
+                         "patch-binding-cleanup.py", "patch-ruby-compat.py", "patch-game-editor.py",
+                         "game-editor.rb", "physfs-metadata-stat.patch"):
+                (recipe / name).write_bytes(b"recipe")
+            script = (
+                "stage1_image=locked\nemscripten_image=locked\n"
+                "build_stage1() {\n  compile stage1\n}\n\n"
+                "build_core() {\n  compile core\n}\n\nbuild_frontend() {\n  link\n}\n"
+            )
+            (recipe / "build-web.sh").write_text(script)
+            stage1 = cache.stage1_key(root)
+            core = cache.core_key(root)
+            (recipe / "game-editor.rb").write_bytes(b"updated ruby")
+            self.assertEqual(cache.stage1_key(root), stage1)
+            self.assertNotEqual(cache.core_key(root), core)
+            core_after_rb = cache.core_key(root)
+            (recipe / "patch-game-editor.py").write_bytes(b"updated patch")
+            self.assertEqual(cache.stage1_key(root), stage1)
+            self.assertNotEqual(cache.core_key(root), core_after_rb)
+
     def test_ruby_translation_units_do_not_form_a_giant_lto_module(self):
         spec = importlib.util.spec_from_file_location("memory", Path(__file__).with_name("patch-build-memory.py"))
         memory = importlib.util.module_from_spec(spec)
