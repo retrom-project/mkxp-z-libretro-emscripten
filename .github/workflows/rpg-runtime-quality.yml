@@ -24,6 +24,7 @@ jobs:
         run: |
           mkdir -p .cache/test-inputs/boost
           cd .cache/test-inputs/boost
+          sudo apt-get update
           apt-get download libboost1.83-dev
           dpkg-deb --extract libboost1.83-dev_*.deb .
           echo "CPLUS_INCLUDE_PATH=$PWD/usr/include" >> "$GITHUB_ENV"
