@@ -117,6 +117,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertIn(f".github/rpg-runtime/{name}", cache)
             self.assertIn(f".github/rpg-runtime/{name}", workflow)
 
+    def test_workflows_refresh_apt_index_before_downloading_boost_headers(self) -> None:
+        for name in ("rpg-runtime-quality.yml", "rpg-runtime-release.yml"):
+            workflow = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+            self.assertIn("sudo apt-get update", workflow)
+            self.assertLess(workflow.index("sudo apt-get update"), workflow.index("apt-get download libboost1.83-dev"))
+
 
 if __name__ == "__main__":
     unittest.main()
