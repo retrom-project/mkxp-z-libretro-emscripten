@@ -53,8 +53,8 @@ class BuildCacheTests(unittest.TestCase):
             recipe.mkdir(parents=True)
             for name in ("patch-runtime.py", "mkxp-deterministic-bindings.patch", "patch-ruby.py",
                          "ruby-try-catch-unwind.patch", "patch-build-memory.py", "patch-startup.py",
-                         "patch-binding-cleanup.py", "patch-ruby-compat.py", "patch-game-editor.py",
-                         "game-editor.rb", "physfs-metadata-stat.patch"):
+                         "patch-binding-cleanup.py", "patch-ruby-compat.py", "patch-cjk-fonts.py",
+                         "patch-game-editor.py", "game-editor.rb", "physfs-metadata-stat.patch"):
                 (recipe / name).write_bytes(b"recipe")
             script = (
                 "stage1_image=locked\nemscripten_image=locked\n"

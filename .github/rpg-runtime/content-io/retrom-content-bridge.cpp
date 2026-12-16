@@ -47,8 +47,10 @@ EM_JS(void, startRead, (Task* task, const char* fileId, uint32_t low, uint32_t h
       typeof bridge.readIntoById !== 'function' || typeof bridge.reportFailure !== 'function') {
     _retrom_content_finish(task, 0, 16); return;
   }
-  const id = UTF8ToString(fileId), offset = high * 4294967296 + low;
-  const controller = new AbortController(), bytes = new Uint8Array(length);
+  const id = UTF8ToString(fileId);
+  const offset = (high >>> 0) * 4294967296 + (low >>> 0);
+  const byteLength = length >>> 0, dest = destination >>> 0;
+  const controller = new AbortController(), bytes = new Uint8Array(byteLength);
   const pending = Module['retromContentPending'] || (Module['retromContentPending'] = new Map());
   let settled = false;
   const finish = (count, code) => {
@@ -68,8 +70,8 @@ EM_JS(void, startRead, (Task* task, const char* fileId, uint32_t low, uint32_t h
   Promise.resolve().then(() => bridge.readIntoById(id, offset, bytes, controller.signal)).then(count => {
     if (settled) {return;}
     // WASM memory can grow while the Promise is pending. Reacquire HEAPU8.
-    if (count !== length || destination > HEAPU8.length - length) {finish(0, 2); return;}
-    HEAPU8.set(bytes, destination); finish(count, 0);
+    if (count !== byteLength || dest > HEAPU8.length - byteLength) {finish(0, 2); return;}
+    HEAPU8.set(bytes, dest); finish(count, 0);
   }, error => {
     if (settled) {return;}
     const code = error && Number.isInteger(error.codeNumber) ? error.codeNumber :

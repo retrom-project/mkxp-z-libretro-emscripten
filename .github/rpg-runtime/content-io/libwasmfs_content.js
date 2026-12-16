@@ -20,12 +20,13 @@ addToLibrary({
         length = Math.min(length, Math.max(0, size - offset));
         offset = Math.min(offset, size);
         let done = 0;
+        const base = buffer >>> 0;
         // Even EOF/zero length traverses the bridge to enforce revocation. The runtime reader bounds each
         // network attempt and waits through outages, so a portion has no deadline of its own here.
         do {
           const count = Math.min(262144, length - done), at = offset + done;
           const result = _retrom_content_read_bridge(id, at % 4294967296, Math.floor(at / 4294967296),
-            count, buffer + done);
+            count, base + done);
           if (result < 0) {return result;}
           if (result !== count) {return -{{{ cDefs.EIO }}};}
           done += result;
