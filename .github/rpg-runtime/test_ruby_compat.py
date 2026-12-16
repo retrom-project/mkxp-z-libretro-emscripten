@@ -54,6 +54,34 @@ class RubyCompatTests(unittest.TestCase):
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_frozen_win32api_call_tolerates_missing_native_entry_without_frozen_error(self):
+        patch = module()
+        source = (ROOT / "mkxp-z/scripts/preload/win32_wrap.rb").read_text(encoding="utf-8")
+        patched = patch.patch_win32_wrap(source)
+        for invalid in (source.replace(patch.WIN32_OLD, ""), patched):
+            with self.assertRaisesRegex(ValueError, "MKXP_WIN32_WRAP_SOURCE_INVALID"):
+                patch.patch_win32_wrap(invalid)
+        harness = """
+          module System
+            def self.is_windows?; false; end
+            def self.puts(msg); ($logged ||= []) << msg; end
+          end
+          module Graphics
+            def self.update; end
+          end
+          class Win32API
+            def initialize(*); raise 'no native dll'; end
+            def call(*); raise 'native should not run'; end
+          end
+        """ + patched + """
+          api = Win32API.new('kernel32', 'GetPrivateProfileStringA', 'pppplp', 'l').freeze
+          raise 'first call' unless api.call('Game', 'Title', '', ' ' * 16, 16, './Game.ini') == 0
+          raise 'second call' unless api.call('Game', 'Title', '', ' ' * 16, 16, './Game.ini') == 0
+          raise 'duplicate log' unless $logged.length == 1
+        """
+        result = subprocess.run(["ruby", "-e", harness], text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
