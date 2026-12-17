@@ -1,4 +1,4 @@
-"""Restore legacy Ruby no-op taint APIs and frozen Win32API tolerance in the RGSS sandbox."""
+"""Restore legacy Ruby RGSS compatibility APIs, frozen Win32API tolerance, and native Rijndael wfcrypt."""
 
 import argparse
 from pathlib import Path
@@ -7,9 +7,11 @@ import zipfile
 
 ANCHOR = '        SANDBOX_AWAIT(rb_define_method, sb()->rb_mKernel(), "type", (VALUE (*)(ANYARGS))legacy_kernel_type, 0);\n'
 COMPATIBILITY = '''
-        // Ruby 3.2 removed the taint APIs used by older RGSS scripts. Preserve
-        // Ruby 2.7-3.1's no-op semantics inside the existing sandbox boundary.
+        // Ruby 3.2 removed legacy taint APIs and Fixnum/Bignum aliases used by
+        // older RGSS scripts. Preserve Ruby 2.7-3.1 semantics inside the sandbox.
         SANDBOX_AWAIT(rb_eval_string, R"ruby(
+Fixnum = Integer unless defined?(Fixnum)
+Bignum = Integer unless defined?(Bignum)
 class Object
   def taint; self; end
   alias untaint taint
@@ -20,6 +22,258 @@ class Object
 end
 )ruby");
 '''
+
+WIN32_CLASS_ANCHOR = '        SANDBOX_AWAIT(rb_define_alias, win32api_class, "Call", "call");\n'
+WIN32_CLASS_EXTRA = (
+    '        SANDBOX_AWAIT(rb_define_singleton_method, win32api_class, "_mkxp_rijndael_cbc", '
+    '(VALUE (*)(ANYARGS))win32api_rijndael_cbc, -1);\n'
+)
+
+WIN32_CALL_ANCHOR = "void sandbox_binding_init::operator()() {\n"
+RIJNDAEL_CPP = r'''namespace retrom_rijndael {
+static constexpr uint8_t kSbox[256] = {
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+};
+static constexpr uint8_t kInvSbox[256] = {
+    0x52,0x09,0x6a,0xd5,0x30,0x36,0xa5,0x38,0xbf,0x40,0xa3,0x9e,0x81,0xf3,0xd7,0xfb,
+    0x7c,0xe3,0x39,0x82,0x9b,0x2f,0xff,0x87,0x34,0x8e,0x43,0x44,0xc4,0xde,0xe9,0xcb,
+    0x54,0x7b,0x94,0x32,0xa6,0xc2,0x23,0x3d,0xee,0x4c,0x95,0x0b,0x42,0xfa,0xc3,0x4e,
+    0x08,0x2e,0xa1,0x66,0x28,0xd9,0x24,0xb2,0x76,0x5b,0xa2,0x49,0x6d,0x8b,0xd1,0x25,
+    0x72,0xf8,0xf6,0x64,0x86,0x68,0x98,0x16,0xd4,0xa4,0x5c,0xcc,0x5d,0x65,0xb6,0x92,
+    0x6c,0x70,0x48,0x50,0xfd,0xed,0xb9,0xda,0x5e,0x15,0x46,0x57,0xa7,0x8d,0x9d,0x84,
+    0x90,0xd8,0xab,0x00,0x8c,0xbc,0xd3,0x0a,0xf7,0xe4,0x58,0x05,0xb8,0xb3,0x45,0x06,
+    0xd0,0x2c,0x1e,0x8f,0xca,0x3f,0x0f,0x02,0xc1,0xaf,0xbd,0x03,0x01,0x13,0x8a,0x6b,
+    0x3a,0x91,0x11,0x41,0x4f,0x67,0xdc,0xea,0x97,0xf2,0xcf,0xce,0xf0,0xb4,0xe6,0x73,
+    0x96,0xac,0x74,0x22,0xe7,0xad,0x35,0x85,0xe2,0xf9,0x37,0xe8,0x1c,0x75,0xdf,0x6e,
+    0x47,0xf1,0x1a,0x71,0x1d,0x29,0xc5,0x89,0x6f,0xb7,0x62,0x0e,0xaa,0x18,0xbe,0x1b,
+    0xfc,0x56,0x3e,0x4b,0xc6,0xd2,0x79,0x20,0x9a,0xdb,0xc0,0xfe,0x78,0xcd,0x5a,0xf4,
+    0x1f,0xdd,0xa8,0x33,0x88,0x07,0xc7,0x31,0xb1,0x12,0x10,0x59,0x27,0x80,0xec,0x5f,
+    0x60,0x51,0x7f,0xa9,0x19,0xb5,0x4a,0x0d,0x2d,0xe5,0x7a,0x9f,0x93,0xc9,0x9c,0xef,
+    0xa0,0xe0,0x3b,0x4d,0xae,0x2a,0xf5,0xb0,0xc8,0xeb,0xbb,0x3c,0x83,0x53,0x99,0x61,
+    0x17,0x2b,0x04,0x7e,0xba,0x77,0xd6,0x26,0xe1,0x69,0x14,0x63,0x55,0x21,0x0c,0x7d,
+};
+static inline uint8_t xtime(uint8_t x) noexcept {
+    return (uint8_t)((x << 1) ^ ((x & 0x80) ? 0x1b : 0x00));
+}
+static inline uint8_t gmul(uint8_t a, uint8_t b) noexcept {
+    uint8_t p = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (b & 1) p ^= a;
+        a = xtime(a);
+        b >>= 1;
+    }
+    return p;
+}
+static inline void expand_key(const uint8_t *key, int nb, int nk, int nr, uint8_t *w) noexcept {
+    const int totalWords = nb * (nr + 1);
+    std::memcpy(w, key, (size_t)nk * 4);
+    uint8_t rcon = 1;
+    for (int i = nk; i < totalWords; ++i) {
+        uint8_t t0 = w[(i - 1) * 4 + 0];
+        uint8_t t1 = w[(i - 1) * 4 + 1];
+        uint8_t t2 = w[(i - 1) * 4 + 2];
+        uint8_t t3 = w[(i - 1) * 4 + 3];
+        if (i % nk == 0) {
+            uint8_t u0 = (uint8_t)(kSbox[t1] ^ rcon);
+            uint8_t u1 = kSbox[t2];
+            uint8_t u2 = kSbox[t3];
+            uint8_t u3 = kSbox[t0];
+            t0 = u0; t1 = u1; t2 = u2; t3 = u3;
+            rcon = xtime(rcon);
+        } else if (nk > 6 && (i % nk == 4)) {
+            t0 = kSbox[t0]; t1 = kSbox[t1]; t2 = kSbox[t2]; t3 = kSbox[t3];
+        }
+        w[i * 4 + 0] = (uint8_t)(w[(i - nk) * 4 + 0] ^ t0);
+        w[i * 4 + 1] = (uint8_t)(w[(i - nk) * 4 + 1] ^ t1);
+        w[i * 4 + 2] = (uint8_t)(w[(i - nk) * 4 + 2] ^ t2);
+        w[i * 4 + 3] = (uint8_t)(w[(i - nk) * 4 + 3] ^ t3);
+    }
+}
+static inline void shift_offsets(int nb, int (&sh)[4]) noexcept {
+    sh[0] = 0; sh[1] = 1;
+    sh[2] = (nb == 8) ? 3 : 2;
+    sh[3] = (nb == 8) ? 4 : 3;
+}
+static void encrypt_block(uint8_t *s, const uint8_t *w, int nb, int nr) noexcept {
+    const int bs = nb * 4;
+    int sh[4]; shift_offsets(nb, sh);
+    uint8_t tmp[32];
+    for (int i = 0; i < bs; ++i) s[i] ^= w[i];
+    for (int r = 1; r <= nr; ++r) {
+        for (int row = 0; row < 4; ++row) {
+            for (int col = 0; col < nb; ++col) {
+                tmp[col * 4 + row] = kSbox[s[((col + sh[row]) % nb) * 4 + row]];
+            }
+        }
+        const uint8_t *rk = w + r * bs;
+        if (r < nr) {
+            for (int col = 0; col < nb; ++col) {
+                const int idx = col * 4;
+                const uint8_t a0 = tmp[idx], a1 = tmp[idx + 1], a2 = tmp[idx + 2], a3 = tmp[idx + 3];
+                const uint8_t x = (uint8_t)(a0 ^ a1 ^ a2 ^ a3);
+                s[idx + 0] = (uint8_t)(a0 ^ x ^ xtime((uint8_t)(a0 ^ a1)) ^ rk[idx + 0]);
+                s[idx + 1] = (uint8_t)(a1 ^ x ^ xtime((uint8_t)(a1 ^ a2)) ^ rk[idx + 1]);
+                s[idx + 2] = (uint8_t)(a2 ^ x ^ xtime((uint8_t)(a2 ^ a3)) ^ rk[idx + 2]);
+                s[idx + 3] = (uint8_t)(a3 ^ x ^ xtime((uint8_t)(a3 ^ a0)) ^ rk[idx + 3]);
+            }
+        } else {
+            for (int i = 0; i < bs; ++i) s[i] = (uint8_t)(tmp[i] ^ rk[i]);
+        }
+    }
+}
+static void decrypt_block(uint8_t *s, const uint8_t *w, int nb, int nr) noexcept {
+    const int bs = nb * 4;
+    int sh[4]; shift_offsets(nb, sh);
+    uint8_t tmp[32];
+    const uint8_t *rk = w + nr * bs;
+    for (int i = 0; i < bs; ++i) s[i] ^= rk[i];
+    for (int r = nr - 1; r >= 0; --r) {
+        for (int row = 0; row < 4; ++row) {
+            for (int col = 0; col < nb; ++col) {
+                int src = col - sh[row];
+                if (src < 0) src += nb;
+                tmp[col * 4 + row] = kInvSbox[s[src * 4 + row]];
+            }
+        }
+        rk = w + r * bs;
+        for (int i = 0; i < bs; ++i) tmp[i] ^= rk[i];
+        if (r > 0) {
+            for (int col = 0; col < nb; ++col) {
+                const int idx = col * 4;
+                const uint8_t a0 = tmp[idx], a1 = tmp[idx + 1], a2 = tmp[idx + 2], a3 = tmp[idx + 3];
+                s[idx + 0] = (uint8_t)(gmul(a0, 14) ^ gmul(a1, 11) ^ gmul(a2, 13) ^ gmul(a3, 9));
+                s[idx + 1] = (uint8_t)(gmul(a0, 9)  ^ gmul(a1, 14) ^ gmul(a2, 11) ^ gmul(a3, 13));
+                s[idx + 2] = (uint8_t)(gmul(a0, 13) ^ gmul(a1, 9)  ^ gmul(a2, 14) ^ gmul(a3, 11));
+                s[idx + 3] = (uint8_t)(gmul(a0, 11) ^ gmul(a1, 13) ^ gmul(a2, 9)  ^ gmul(a3, 14));
+            }
+        } else {
+            std::memcpy(s, tmp, (size_t)bs);
+        }
+    }
+}
+static bool cbc_transform(bool encrypt, uint8_t *data, size_t len, int nb, int nk,
+                          const uint8_t *iv, const uint8_t *key) noexcept {
+    if ((nb != 4 && nb != 6 && nb != 8) || (nk != 4 && nk != 6 && nk != 8)) return false;
+    const size_t bs = (size_t)nb * 4;
+    if (len % bs != 0) return false;
+    if (len == 0) return true;
+    if (!data || !iv || !key) return false;
+    const int nr = (nb > nk ? nb : nk) + 6;
+    uint8_t w[15 * 32];
+    expand_key(key, nb, nk, nr, w);
+    uint8_t prev[32], saved[32];
+    std::memcpy(prev, iv, bs);
+    for (size_t off = 0; off < len; off += bs) {
+        uint8_t *blk = data + off;
+        if (encrypt) {
+            for (size_t i = 0; i < bs; ++i) blk[i] ^= prev[i];
+            encrypt_block(blk, w, nb, nr);
+            std::memcpy(prev, blk, bs);
+        } else {
+            std::memcpy(saved, blk, bs);
+            decrypt_block(blk, w, nb, nr);
+            for (size_t i = 0; i < bs; ++i) blk[i] ^= prev[i];
+            std::memcpy(prev, saved, bs);
+        }
+    }
+    return true;
+}
+} // namespace retrom_rijndael
+
+static VALUE win32api_rijndael_cbc(int32_t argc, wasm_ptr_t argv, VALUE self) {
+    struct coro : boost::asio::coroutine {
+        typedef decl_slots<VALUE, VALUE, VALUE, wasm_ptr_t, wasm_ptr_t, wasm_ptr_t,
+                           wasm_size_t, wasm_size_t, wasm_size_t, int32_t, int32_t, int32_t> slots;
+
+        VALUE operator()(int32_t argc, wasm_ptr_t argv, VALUE self) {
+            BOOST_ASIO_CORO_REENTER (this) {
+                SANDBOX_AWAIT(check_arity, argc, 7, 7);
+                SANDBOX_SLOT(0) = sb()->ref<VALUE>(argv, 1);
+                SANDBOX_SLOT(1) = sb()->ref<VALUE>(argv, 4);
+                SANDBOX_SLOT(2) = sb()->ref<VALUE>(argv, 5);
+                SANDBOX_AWAIT_S(9, rb_num2int, sb()->ref<VALUE>(argv, 2));
+                SANDBOX_AWAIT_S(10, rb_num2int, sb()->ref<VALUE>(argv, 3));
+                SANDBOX_AWAIT_S(11, rb_num2int, sb()->ref<VALUE>(argv, 6));
+                if ((SANDBOX_SLOT(9) != 4 && SANDBOX_SLOT(9) != 6 && SANDBOX_SLOT(9) != 8) ||
+                    (SANDBOX_SLOT(10) != 4 && SANDBOX_SLOT(10) != 6 && SANDBOX_SLOT(10) != 8) ||
+                    SANDBOX_SLOT(11) < 0 || (SANDBOX_SLOT(11) % (SANDBOX_SLOT(9) * 4)) != 0) {
+                    return SANDBOX_FALSE;
+                }
+                SANDBOX_AWAIT_S(3, rb_string_value_ptr, &SANDBOX_SLOT(0));
+                SANDBOX_AWAIT(rb_str_modify, SANDBOX_SLOT(0));
+                SANDBOX_AWAIT_S(3, rb_string_value_ptr, &SANDBOX_SLOT(0));
+                SANDBOX_AWAIT_S(6, get_bytesize, SANDBOX_SLOT(0));
+                SANDBOX_AWAIT_S(4, rb_string_value_ptr, &SANDBOX_SLOT(1));
+                SANDBOX_AWAIT_S(7, get_bytesize, SANDBOX_SLOT(1));
+                SANDBOX_AWAIT_S(5, rb_string_value_ptr, &SANDBOX_SLOT(2));
+                SANDBOX_AWAIT_S(8, get_bytesize, SANDBOX_SLOT(2));
+                if (SANDBOX_SLOT(6) < (wasm_size_t)SANDBOX_SLOT(11) ||
+                    SANDBOX_SLOT(7) < (wasm_size_t)(SANDBOX_SLOT(9) * 4) ||
+                    SANDBOX_SLOT(8) < (wasm_size_t)(SANDBOX_SLOT(10) * 4)) {
+                    return SANDBOX_FALSE;
+                }
+                if (SANDBOX_SLOT(11) == 0) {
+                    return SANDBOX_TRUE;
+                }
+                sb()->check_bounds(SANDBOX_SLOT(3), (wasm_size_t)SANDBOX_SLOT(11));
+                sb()->check_bounds(SANDBOX_SLOT(4), (wasm_size_t)(SANDBOX_SLOT(9) * 4));
+                sb()->check_bounds(SANDBOX_SLOT(5), (wasm_size_t)(SANDBOX_SLOT(10) * 4));
+                return SANDBOX_BOOL_TO_VALUE(retrom_rijndael::cbc_transform(
+                    SANDBOX_VALUE_TO_BOOL(sb()->ref<VALUE>(argv, 0)),
+                    &sb()->ref<uint8_t>(SANDBOX_SLOT(3)),
+                    (size_t)SANDBOX_SLOT(11),
+                    SANDBOX_SLOT(9),
+                    SANDBOX_SLOT(10),
+                    &sb()->ref<uint8_t>(SANDBOX_SLOT(4)),
+                    &sb()->ref<uint8_t>(SANDBOX_SLOT(5))
+                ));
+            }
+            return SANDBOX_FALSE;
+        }
+    };
+
+    return sb()->bind<struct coro>()()(argc, argv, self);
+}
+
+'''
+
+WIN32_IMPL_ANCHOR = "module Win32API_Impl\n"
+WFCRYPT_IMPL = (
+    "module Win32API_Impl\n"
+    "\tmodule Wfcrypt\n"
+    "\t\tclass Encrypt\n"
+    "\t\t\tdef call(args)\n"
+    "\t\t\t\treturn 0 if args.length < 6\n"
+    "\t\t\t\tWin32API._mkxp_rijndael_cbc(true, args[0], args[1], args[2], args[3], args[4], args[5]) ? 1 : 0\n"
+    "\t\t\tend\n"
+    "\t\tend\n"
+    "\t\tclass Decrypt\n"
+    "\t\t\tdef call(args)\n"
+    "\t\t\t\treturn 0 if args.length < 6\n"
+    "\t\t\t\tWin32API._mkxp_rijndael_cbc(false, args[0], args[1], args[2], args[3], args[4], args[5]) ? 1 : 0\n"
+    "\t\t\tend\n"
+    "\t\tend\n"
+    "\tend\n"
+    "\tWFcrypt = Wfcrypt\n"
+)
+
+WIN32_DLL_OLD = '\t\tdll = kappatalize(dll.chomp(".dll"))\n'
+WIN32_DLL_NEW = '\t\tdll = kappatalize(dll.sub(/\\.dll\\z/i, ""))\n'
 
 WIN32_OLD = (
     "\t\tif TOLERATE_ERRORS\n"
@@ -45,15 +299,33 @@ WIN32_NEW = (
 
 
 def patch_binding(source: str) -> str:
-    if source.count(ANCHOR) != 1 or COMPATIBILITY in source:
+    if (
+        source.count(ANCHOR) != 1
+        or source.count(WIN32_CLASS_ANCHOR) != 1
+        or source.count(WIN32_CALL_ANCHOR) != 1
+        or "Fixnum = Integer" in source
+        or "namespace retrom_rijndael" in source
+    ):
         raise ValueError("MKXP_RUBY_COMPAT_SOURCE_INVALID")
-    return source.replace(ANCHOR, ANCHOR + COMPATIBILITY)
+    source = source.replace(WIN32_CALL_ANCHOR, RIJNDAEL_CPP + WIN32_CALL_ANCHOR, 1)
+    source = source.replace(ANCHOR, ANCHOR + COMPATIBILITY, 1)
+    source = source.replace(WIN32_CLASS_ANCHOR, WIN32_CLASS_ANCHOR + WIN32_CLASS_EXTRA, 1)
+    return source
 
 
 def patch_win32_wrap(source: str) -> str:
-    if source.count(WIN32_OLD) != 1 or "@@frozen_called" in source:
+    if (
+        source.count(WIN32_IMPL_ANCHOR) != 1
+        or source.count(WIN32_DLL_OLD) != 1
+        or source.count(WIN32_OLD) != 1
+        or "module Wfcrypt" in source
+        or "@@frozen_called" in source
+    ):
         raise ValueError("MKXP_WIN32_WRAP_SOURCE_INVALID")
-    return source.replace(WIN32_OLD, WIN32_NEW, 1)
+    source = source.replace(WIN32_IMPL_ANCHOR, WFCRYPT_IMPL, 1)
+    source = source.replace(WIN32_DLL_OLD, WIN32_DLL_NEW, 1)
+    source = source.replace(WIN32_OLD, WIN32_NEW, 1)
+    return source
 
 
 def patch_preload_archive(archive: Path) -> None:
