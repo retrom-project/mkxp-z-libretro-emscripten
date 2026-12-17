@@ -24,6 +24,34 @@ performance.now=now;globalThis._retrom_content_read_bridge=(...args)=>{calls.pus
 assert.equal(await backend.write(),-69);
 assert.equal(await backend.read(1,0,-1,0),-28);
 assert.equal(await backend.read(1,0,5,5368709241),2);
+// Offsets with bit 31 set in the low 32-bit word (2 GiB..4 GiB and 6 GiB..8 GiB) pass unsigned parts.
+calls.length=0;
+const near4GiB=4229156017;
+assert.equal(await backend.read(1,64,22,near4GiB),22);
+assert.equal(calls.length,1);assert.equal(calls[0][1],near4GiB);assert.equal(calls[0][2],0);
+// Simulate WASM32 EM_JS signed i32 marshalling against the actual startRead bridge body.
+const bridgeCpp=await readFile(new URL('./content-io/retrom-content-bridge.cpp',import.meta.url),'utf8');
+const emJsMatch=bridgeCpp.match(/EM_JS\(void,\s*startRead,\s*\([^)]*\),\s*\{([\s\S]*?)\n\}\);/);
+assert.ok(emJsMatch,'startRead EM_JS body not found');
+const startRead=new Function('task','fileId','low','high','length','destination',
+  'Module','UTF8ToString','_retrom_content_finish','HEAPU8',emJsMatch[1]);
+const readOffsets=[];
+const finishes=[];
+const heap=new Uint8Array(1024);
+const fakeModule={retromContentBridge:{
+  abi:'content-io-v1',
+  contractSha256:'e1f59c8e5e6c1175444a09c0e8c8c4095a3be6d6c3d836a1c594e4f67f026e21',
+  readIntoById:async (id,offset,bytes)=>{readOffsets.push({id,offset,len:bytes.length});bytes.fill(0x5a);return bytes.length;},
+  reportFailure:()=>{},
+}};
+for (const expected of [near4GiB, 6442450961]) {
+  const low=(expected % 4294967296) | 0, high=Math.floor(expected / 4294967296) | 0;
+  assert.ok(low < 0,'regression requires bit 31 set in low word');
+  startRead(1,1,low,high,22,64,fakeModule,()=>'file-1',(t,count,code)=>finishes.push({t,count,code}),heap);
+}
+await new Promise(resolve=>setTimeout(resolve,0));
+assert.deepEqual(readOffsets,[{id:'file-1',offset:near4GiB,len:22},{id:'file-1',offset:6442450961,len:22}]);
+assert.deepEqual(finishes,[{t:1,count:22,code:0},{t:1,count:22,code:0}]);
 globalThis._retrom_content_read_bridge=()=>-11;
 assert.equal(await backend.read(1,0,0,5368709243),-11);
 console.log('Content capability segmentation: ok');

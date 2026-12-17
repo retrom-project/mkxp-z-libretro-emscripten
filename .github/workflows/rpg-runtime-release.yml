@@ -28,6 +28,7 @@ on:
       - .github/rpg-runtime/patch-startup.py
       - .github/rpg-runtime/patch-binding-cleanup.py
       - .github/rpg-runtime/patch-ruby-compat.py
+      - .github/rpg-runtime/patch-cjk-fonts.py
       - .github/rpg-runtime/patch-game-editor.py
       - .github/rpg-runtime/game-editor.rb
       - .github/rpg-runtime/physfs-metadata-stat.patch
