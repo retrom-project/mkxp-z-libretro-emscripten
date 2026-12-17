@@ -98,9 +98,49 @@ class RubyCompatTests(unittest.TestCase):
           raise 'dec failed' unless dec.call(buf, 8, 8, iv, key, 32) == 1
           raise 'dec restored' unless buf.getbyte(0) == 0x41
           raise 'calls' unless $calls == [[true, 8, 8, 32], [false, 8, 8, 32]]
+
+          mb2wc = Win32API.new('kernel32', 'MultiByteToWideChar', %w(i l p i p i), 'l').freeze
+          wc2mb = Win32API.new('kernel32', 'WideCharToMultiByte', %w(i l p i p i p p), 'l').freeze
+          msg = "テスト失敗: EventCg.rbdata"
+          wlen = mb2wc.call(65001, 0, msg, -1, nil, 0)
+          raise "bad wlen #{wlen}" unless wlen == msg.length + 1
+          wbuf = ("\\x00" * (wlen * 2)).b
+          raise 'mb2wc write' unless mb2wc.call(65001, 0, msg, -1, wbuf, wlen) == wlen
+          mlen = wc2mb.call(0, 0, wbuf, -1, nil, 0, nil, nil)
+          mbuf = ("\\x00" * mlen).b
+          raise 'wc2mb write' unless wc2mb.call(0, 0, wbuf, -1, mbuf, mlen, nil, nil) == mlen
+          roundtrip = mbuf.delete_suffix("\\x00".b).force_encoding(Encoding::UTF_8)
+          raise "roundtrip #{roundtrip.inspect}" unless roundtrip == msg
+
+          sjis = "日本語タイトル".encode(Encoding::Windows_31J)
+          swlen = mb2wc.call(0, 0, sjis, -1, nil, 0)
+          swbuf = ("\\x00" * (swlen * 2)).b
+          mb2wc.call(0, 0, sjis, -1, swbuf, swlen)
+          smlen = wc2mb.call(65001, 0, swbuf, -1, nil, 0, nil, nil)
+          smbuf = ("\\x00" * smlen).b
+          wc2mb.call(65001, 0, swbuf, -1, smbuf, smlen, nil, nil)
+          decoded = smbuf.delete_suffix("\\x00".b).force_encoding(Encoding::UTF_8)
+          raise "sjis decode #{decoded.inspect}" unless decoded == "日本語タイトル"
         """
         result = subprocess.run(["ruby", "-e", harness], text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_wasi_and_filesystem_case_insensitive_patches(self):
+        patch = module()
+        fs_src = (ROOT / "mkxp-z/src/filesystem/filesystem.cpp").read_text(encoding="utf-8")
+        fs_patched = patch.patch_filesystem(fs_src)
+        self.assertIn("data.p->pathCache.insert(lowerCase, mixedCase);", fs_patched)
+        for invalid in (fs_src.replace(patch.FS_DIR_CACHE_OLD, ""), fs_patched):
+            with self.assertRaisesRegex(ValueError, "MKXP_FILESYSTEM_SOURCE_INVALID"):
+                patch.patch_filesystem(invalid)
+
+        wasi_src = (ROOT / "mkxp-z/binding-sandbox/wasi.cpp").read_text(encoding="utf-8")
+        wasi_patched = patch.patch_wasi(wasi_src)
+        self.assertIn("mkxp_retro::fs->desensitize(joined_path.c_str())", wasi_patched)
+        self.assertIn("mkxp_retro::fs->desensitize(parent.c_str())", wasi_patched)
+        for invalid in (wasi_src.replace(patch.WASI_JOIN_OLD, ""), wasi_patched):
+            with self.assertRaisesRegex(ValueError, "MKXP_WASI_SOURCE_INVALID"):
+                patch.patch_wasi(invalid)
 
     def test_native_rijndael_cbc_matches_nist_vectors_and_all_block_key_sizes(self):
         patch = module()

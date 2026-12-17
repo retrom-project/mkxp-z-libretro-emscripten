@@ -255,6 +255,82 @@ static VALUE win32api_rijndael_cbc(int32_t argc, wasm_ptr_t argv, VALUE self) {
 WIN32_IMPL_ANCHOR = "module Win32API_Impl\n"
 WFCRYPT_IMPL = (
     "module Win32API_Impl\n"
+    "\tmodule Kernel32\n"
+    "\t\tmodule EncodingHelper\n"
+    "\t\t\tdef self.encoding_for(codepage, raw = nil)\n"
+    "\t\t\t\tcase codepage.to_i\n"
+    "\t\t\t\twhen 65001\n"
+    "\t\t\t\t\tEncoding::UTF_8\n"
+    "\t\t\t\twhen 932\n"
+    "\t\t\t\t\tEncoding::Windows_31J\n"
+    "\t\t\t\twhen 936\n"
+    "\t\t\t\t\tEncoding::GBK\n"
+    "\t\t\t\twhen 950\n"
+    "\t\t\t\t\tEncoding::Big5\n"
+    "\t\t\t\twhen 949\n"
+    "\t\t\t\t\tEncoding::CP949\n"
+    "\t\t\t\twhen 1252\n"
+    "\t\t\t\t\tEncoding::Windows_1252\n"
+    "\t\t\t\telse\n"
+    "\t\t\t\t\tif raw && !raw.dup.force_encoding(Encoding::UTF_8).valid_encoding?\n"
+    "\t\t\t\t\t\tEncoding::Windows_31J\n"
+    "\t\t\t\t\telse\n"
+    "\t\t\t\t\t\tEncoding::UTF_8\n"
+    "\t\t\t\t\tend\n"
+    "\t\t\t\tend\n"
+    "\t\t\tend\n"
+    "\t\tend\n"
+    "\t\tclass MultiByteToWideChar\n"
+    "\t\t\tdef call(args)\n"
+    "\t\t\t\treturn 0 if args.length < 6 || !args[2].is_a?(String)\n"
+    "\t\t\t\tcodepage, _flags, src, src_len, dst, dst_cch = args\n"
+    "\t\t\t\traw = src.b\n"
+    "\t\t\t\tif src_len.to_i < 0\n"
+    "\t\t\t\t\tnul = raw.index(\"\\x00\".b)\n"
+    "\t\t\t\t\tslice = nul ? raw.byteslice(0, nul + 1) : raw + \"\\x00\".b\n"
+    "\t\t\t\telse\n"
+    "\t\t\t\t\tslice = raw.byteslice(0, src_len.to_i) || \"\".b\n"
+    "\t\t\t\tend\n"
+    "\t\t\t\tenc = EncodingHelper.encoding_for(codepage, slice)\n"
+    "\t\t\t\twide = slice.dup.force_encoding(enc).encode(Encoding::UTF_16LE, invalid: :replace, undef: :replace).b\n"
+    "\t\t\t\tunits = wide.bytesize / 2\n"
+    "\t\t\t\treturn units if dst.nil? || dst_cch.to_i <= 0\n"
+    "\t\t\t\treturn 0 unless dst.is_a?(String)\n"
+    "\t\t\t\tlimit = [wide.bytesize, dst_cch.to_i * 2, dst.bytesize].min\n"
+    "\t\t\t\tlimit -= (limit % 2)\n"
+    "\t\t\t\tmemcpy_string(dst, wide.byteslice(0, limit))\n"
+    "\t\t\t\tlimit / 2\n"
+    "\t\t\trescue\n"
+    "\t\t\t\t0\n"
+    "\t\t\tend\n"
+    "\t\tend\n"
+    "\t\tclass WideCharToMultiByte\n"
+    "\t\t\tdef call(args)\n"
+    "\t\t\t\treturn 0 if args.length < 6 || !args[2].is_a?(String)\n"
+    "\t\t\t\tcodepage, _flags, src, src_cch, dst, dst_bytes = args\n"
+    "\t\t\t\traw = src.b\n"
+    "\t\t\t\tif src_cch.to_i < 0\n"
+    "\t\t\t\t\ti = 0\n"
+    "\t\t\t\t\twhile i + 1 < raw.bytesize\n"
+    "\t\t\t\t\t\tbreak if raw.getbyte(i) == 0 && raw.getbyte(i + 1) == 0\n"
+    "\t\t\t\t\t\ti += 2\n"
+    "\t\t\t\t\tend\n"
+    "\t\t\t\t\tslice = (i + 1 < raw.bytesize) ? raw.byteslice(0, i + 2) : (raw.byteslice(0, raw.bytesize - (raw.bytesize % 2)) + \"\\x00\\x00\".b)\n"
+    "\t\t\t\telse\n"
+    "\t\t\t\t\tslice = raw.byteslice(0, src_cch.to_i * 2) || \"\".b\n"
+    "\t\t\t\tend\n"
+    "\t\t\t\tenc = EncodingHelper.encoding_for(codepage)\n"
+    "\t\t\t\tmb = slice.dup.force_encoding(Encoding::UTF_16LE).encode(enc, invalid: :replace, undef: :replace).b\n"
+    "\t\t\t\treturn mb.bytesize if dst.nil? || dst_bytes.to_i <= 0\n"
+    "\t\t\t\treturn 0 unless dst.is_a?(String)\n"
+    "\t\t\t\tlimit = [mb.bytesize, dst_bytes.to_i, dst.bytesize].min\n"
+    "\t\t\t\tmemcpy_string(dst, mb.byteslice(0, limit))\n"
+    "\t\t\t\tlimit\n"
+    "\t\t\trescue\n"
+    "\t\t\t\t0\n"
+    "\t\t\tend\n"
+    "\t\tend\n"
+    "\tend\n"
     "\tmodule Wfcrypt\n"
     "\t\tclass Encrypt\n"
     "\t\t\tdef call(args)\n"
@@ -271,6 +347,70 @@ WFCRYPT_IMPL = (
     "\tend\n"
     "\tWFcrypt = Wfcrypt\n"
 )
+
+FS_DIR_CACHE_OLD = (
+    "  if (stat.filetype == PHYSFS_FILETYPE_DIRECTORY) {\n"
+    "    /* Create a new list for this directory */\n"
+)
+FS_DIR_CACHE_NEW = (
+    "  if (stat.filetype == PHYSFS_FILETYPE_DIRECTORY) {\n"
+    "    data.p->pathCache.insert(lowerCase, mixedCase);\n"
+    "    /* Create a new list for this directory */\n"
+)
+
+WASI_JOIN_OLD = '''    std::string joined_path(wasi->fdtable[fd].dir_handle()->path);
+    joined_path.push_back('/');
+    joined_path.append(wasi->str(path, path_len), path_len);
+    joined_path = mkxp_retro::fs->normalize(joined_path.c_str(), false, true);
+
+    // Verify that the joined path is a descendant of the directory corresponding to `fd`
+    if (std::strncmp(joined_path.c_str(), wasi->fdtable[fd].dir_handle()->path.c_str(), wasi->fdtable[fd].dir_handle()->path.length()) != 0) {
+        return "";
+    }
+
+    return joined_path;'''
+
+WASI_JOIN_NEW = '''    const std::string &base = wasi->fdtable[fd].dir_handle()->path;
+    std::string joined_path(base);
+    joined_path.push_back('/');
+    joined_path.append(wasi->str(path, path_len), path_len);
+    joined_path = mkxp_retro::fs->normalize(joined_path.c_str(), false, true);
+
+    auto within_base = [&](const char *candidate) -> bool {
+        if (candidate == nullptr) {
+            return false;
+        }
+        if (std::strncmp(candidate, base.c_str(), base.length()) != 0) {
+            return false;
+        }
+        return base == "/" || candidate[base.length()] == '\\0' || candidate[base.length()] == '/';
+    };
+
+    // Verify that the joined path is a descendant of the directory corresponding to `fd`
+    if (!within_base(joined_path.c_str())) {
+        return "";
+    }
+
+    // Match Windows RGSS case-insensitive semantics for existing game/save paths.
+    if (!PHYSFS_exists(joined_path.c_str())) {
+        const char *resolved = mkxp_retro::fs->desensitize(joined_path.c_str());
+        if (within_base(resolved) && std::strcmp(resolved, joined_path.c_str()) != 0) {
+            joined_path = resolved;
+        } else {
+            size_t slash = joined_path.rfind('/');
+            if (slash != std::string::npos && slash > base.length()) {
+                std::string parent = joined_path.substr(0, slash);
+                if (!PHYSFS_exists(parent.c_str())) {
+                    const char *resolved_parent = mkxp_retro::fs->desensitize(parent.c_str());
+                    if (within_base(resolved_parent) && std::strcmp(resolved_parent, parent.c_str()) != 0) {
+                        joined_path = std::string(resolved_parent) + joined_path.substr(slash);
+                    }
+                }
+            }
+        }
+    }
+
+    return joined_path;'''
 
 WIN32_DLL_OLD = '\t\tdll = kappatalize(dll.chomp(".dll"))\n'
 WIN32_DLL_NEW = '\t\tdll = kappatalize(dll.sub(/\\.dll\\z/i, ""))\n'
@@ -319,6 +459,7 @@ def patch_win32_wrap(source: str) -> str:
         or source.count(WIN32_DLL_OLD) != 1
         or source.count(WIN32_OLD) != 1
         or "module Wfcrypt" in source
+        or "module Kernel32" in source
         or "@@frozen_called" in source
     ):
         raise ValueError("MKXP_WIN32_WRAP_SOURCE_INVALID")
@@ -326,6 +467,18 @@ def patch_win32_wrap(source: str) -> str:
     source = source.replace(WIN32_DLL_OLD, WIN32_DLL_NEW, 1)
     source = source.replace(WIN32_OLD, WIN32_NEW, 1)
     return source
+
+
+def patch_filesystem(source: str) -> str:
+    if source.count(FS_DIR_CACHE_OLD) != 1 or FS_DIR_CACHE_NEW in source:
+        raise ValueError("MKXP_FILESYSTEM_SOURCE_INVALID")
+    return source.replace(FS_DIR_CACHE_OLD, FS_DIR_CACHE_NEW, 1)
+
+
+def patch_wasi(source: str) -> str:
+    if source.count(WASI_JOIN_OLD) != 1 or "mkxp_retro::fs->desensitize" in source:
+        raise ValueError("MKXP_WASI_SOURCE_INVALID")
+    return source.replace(WASI_JOIN_OLD, WASI_JOIN_NEW, 1)
 
 
 def patch_preload_archive(archive: Path) -> None:
@@ -358,6 +511,10 @@ def main() -> int:
     root = parser.parse_args().source
     binding = root / "mkxp-z/binding-sandbox/binding-sandbox.cpp"
     binding.write_text(patch_binding(binding.read_text()), encoding="utf-8")
+    filesystem = root / "mkxp-z/src/filesystem/filesystem.cpp"
+    filesystem.write_text(patch_filesystem(filesystem.read_text()), encoding="utf-8")
+    wasi = root / "mkxp-z/binding-sandbox/wasi.cpp"
+    wasi.write_text(patch_wasi(wasi.read_text()), encoding="utf-8")
     preload = root / "mkxp-z/libretro/build/libretro-stage1/preload.zip"
     patch_preload_archive(preload)
     return 0
