@@ -73,6 +73,8 @@ class RubyCompatTests(unittest.TestCase):
           end
           module Graphics
             def self.update; end
+            def self.width; 800; end
+            def self.height; 600; end
           end
           class Win32API
             def initialize(*); raise 'no native dll'; end
@@ -121,6 +123,26 @@ class RubyCompatTests(unittest.TestCase):
           wc2mb.call(65001, 0, swbuf, -1, smbuf, smlen, nil, nil)
           decoded = smbuf.delete_suffix("\\x00".b).force_encoding(Encoding::UTF_8)
           raise "sjis decode #{decoded.inspect}" unless decoded == "日本語タイトル"
+
+          # Path-prefixed DLLs (e.g. System/WFExit, Lib/BackgroundRunning) must not raise NameError.
+          wfexit = Win32API.new('System/WFExit', 'hookExit', 'v', 'l')
+          raise 'wfexit call' unless wfexit.call == 0
+          bg = Win32API.new('Lib\\BackgroundRunning.dll', 'Start', 'v', 'l')
+          raise 'bg call' unless bg.call == 0
+
+          # Standard User32 window/desktop geometry helpers.
+          fw = Win32API.new('user32', 'FindWindow', 'pp', 'l')
+          raise 'FindWindow' unless fw.call('RGSS Player', 'Title') == 42
+          gdw = Win32API.new('user32', 'GetDesktopWindow', 'v', 'l')
+          raise 'GetDesktopWindow' unless gdw.call == 1
+          gwr = Win32API.new('user32', 'GetWindowRect', 'lp', 'i')
+          rect = [0, 0, 0, 0].pack('l4')
+          raise 'GetWindowRect' unless gwr.call(42, rect) == 1 && rect.unpack('l4') == [0, 0, 800, 600]
+          gsm = Win32API.new('user32', 'GetSystemMetrics', 'i', 'i')
+          raise 'GetSystemMetrics' unless gsm.call(0) == 800 && gsm.call(1) == 600
+          spi = Win32API.new('user32', 'SystemParametersInfo', 'iipi', 'i')
+          work = [0, 0, 0, 0].pack('l4')
+          raise 'SystemParametersInfo' unless spi.call(0x30, 0, work, 0) == 1 && work.unpack('l4') == [0, 0, 800, 600]
         """
         result = subprocess.run(["ruby", "-e", harness], text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -147,6 +169,13 @@ class RubyCompatTests(unittest.TestCase):
         for invalid in (wasi_src.replace(patch.WASI_JOIN_OLD, ""), wasi_patched):
             with self.assertRaisesRegex(ValueError, "MKXP_WASI_SOURCE_INVALID"):
                 patch.patch_wasi(invalid)
+
+        rgssad_src = (ROOT / "mkxp-z/src/crypto/rgssad.cpp").read_text(encoding="utf-8")
+        rgssad_patched = patch.patch_rgssad(rgssad_src)
+        self.assertIn('memcmp(header, "Fux2Pack", 8) == 0', rgssad_patched)
+        for invalid in (rgssad_src.replace(patch.RGSS3_OLD, ""), rgssad_patched):
+            with self.assertRaisesRegex(ValueError, "MKXP_RGSSAD_SOURCE_INVALID"):
+                patch.patch_rgssad(invalid)
 
     def test_native_rijndael_cbc_matches_nist_vectors_and_all_block_key_sizes(self):
         patch = module()
