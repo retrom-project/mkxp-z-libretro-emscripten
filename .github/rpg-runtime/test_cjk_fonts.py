@@ -66,6 +66,24 @@ class CjkFontPatchTests(unittest.TestCase):
             subprocess.run(["g++", "-std=c++17", str(cpp), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 
+    def test_per_glyph_fallback_patches_all_display_sources_and_fails_closed(self):
+        patch = module()
+        cases = (
+            ("mkxp-z/src/display/font.h", patch.patch_font_header, "MKXP_CJK_FONT_HEADER_INVALID", "getBundledFont"),
+            ("mkxp-z/src/display/bitmap.h", patch.patch_bitmap_header, "MKXP_CJK_BITMAP_HEADER_INVALID", "FT_Face fallback"),
+            ("mkxp-z/src/display/bitmap.cpp", patch.patch_bitmap, "MKXP_CJK_BITMAP_SOURCE_INVALID", "resolveGlyphFont"),
+        )
+        for rel, fn, err, marker in cases:
+            src = (ROOT / rel).read_text(encoding="utf-8")
+            patched = fn(src)
+            self.assertIn(marker, patched)
+            with self.assertRaisesRegex(ValueError, err):
+                fn(patched)
+        font_src = (ROOT / "mkxp-z/src/display/font.cpp").read_text(encoding="utf-8")
+        patched_font = patch.patch_font(font_src)
+        self.assertIn("SharedFontState::getBundledFont", patched_font)
+        self.assertIn("Font::getFallbackSdlFont", patched_font)
+
 
 if __name__ == "__main__":
     unittest.main()
