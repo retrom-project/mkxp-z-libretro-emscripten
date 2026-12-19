@@ -130,7 +130,13 @@ class RubyCompatTests(unittest.TestCase):
         fs_src = (ROOT / "mkxp-z/src/filesystem/filesystem.cpp").read_text(encoding="utf-8")
         fs_patched = patch.patch_filesystem(fs_src)
         self.assertIn("data.p->pathCache.insert(lowerCase, mixedCase);", fs_patched)
-        for invalid in (fs_src.replace(patch.FS_DIR_CACHE_OLD, ""), fs_patched):
+        self.assertIn(patch.FS_WRITE_PARENT_NEW, fs_patched)
+        self.assertNotIn(patch.FS_WRITE_PARENT_OLD, fs_patched)
+        for invalid in (
+            fs_src.replace(patch.FS_DIR_CACHE_OLD, ""),
+            fs_src.replace(patch.FS_WRITE_PARENT_OLD, ""),
+            fs_patched,
+        ):
             with self.assertRaisesRegex(ValueError, "MKXP_FILESYSTEM_SOURCE_INVALID"):
                 patch.patch_filesystem(invalid)
 

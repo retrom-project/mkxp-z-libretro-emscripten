@@ -358,6 +358,34 @@ FS_DIR_CACHE_NEW = (
     "    /* Create a new list for this directory */\n"
 )
 
+FS_WRITE_PARENT_OLD = (
+    "      // If the path doesn't exist but its parent does,\n"
+    "      // create the parent directory in the PhysFS write directory\n"
+    "      // since it might only exist in PhysFS's read-only search path\n"
+    "      if (!exists) {\n"
+    "        std::string suffix_parent = pop_last_path_element(suffix);\n"
+    "        if (suffix_parent.empty() || suffix_parent.front() != '/') {\n"
+    "          suffix_parent = '/' + suffix_parent;\n"
+    "        }\n"
+    '        if (suffix_parent != "/" && PHYSFS_exists((write_path_prefix + suffix_parent).c_str())) {\n'
+    "          PHYSFS_mkdir(suffix_parent.c_str());\n"
+    "        }\n"
+    "      }\n"
+)
+FS_WRITE_PARENT_NEW = (
+    "      // Ensure the parent directory exists in the PhysFS write directory even\n"
+    "      // when overwriting or updating an existing file from the read-only search path.\n"
+    "      {\n"
+    "        std::string suffix_parent = pop_last_path_element(suffix);\n"
+    "        if (suffix_parent.empty() || suffix_parent.front() != '/') {\n"
+    "          suffix_parent = '/' + suffix_parent;\n"
+    "        }\n"
+    '        if (suffix_parent != "/" && PHYSFS_exists((write_path_prefix + suffix_parent).c_str())) {\n'
+    "          PHYSFS_mkdir(suffix_parent.c_str());\n"
+    "        }\n"
+    "      }\n"
+)
+
 WASI_JOIN_OLD = '''    std::string joined_path(wasi->fdtable[fd].dir_handle()->path);
     joined_path.push_back('/');
     joined_path.append(wasi->str(path, path_len), path_len);
@@ -470,9 +498,16 @@ def patch_win32_wrap(source: str) -> str:
 
 
 def patch_filesystem(source: str) -> str:
-    if source.count(FS_DIR_CACHE_OLD) != 1 or FS_DIR_CACHE_NEW in source:
+    if (
+        source.count(FS_DIR_CACHE_OLD) != 1
+        or FS_DIR_CACHE_NEW in source
+        or source.count(FS_WRITE_PARENT_OLD) != 1
+        or FS_WRITE_PARENT_NEW in source
+    ):
         raise ValueError("MKXP_FILESYSTEM_SOURCE_INVALID")
-    return source.replace(FS_DIR_CACHE_OLD, FS_DIR_CACHE_NEW, 1)
+    source = source.replace(FS_DIR_CACHE_OLD, FS_DIR_CACHE_NEW, 1)
+    source = source.replace(FS_WRITE_PARENT_OLD, FS_WRITE_PARENT_NEW, 1)
+    return source
 
 
 def patch_wasi(source: str) -> str:
