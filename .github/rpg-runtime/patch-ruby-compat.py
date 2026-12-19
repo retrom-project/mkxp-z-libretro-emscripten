@@ -440,8 +440,139 @@ WASI_JOIN_NEW = '''    const std::string &base = wasi->fdtable[fd].dir_handle()-
 
     return joined_path;'''
 
-WIN32_DLL_OLD = '\t\tdll = kappatalize(dll.chomp(".dll"))\n'
-WIN32_DLL_NEW = '\t\tdll = kappatalize(dll.sub(/\\.dll\\z/i, ""))\n'
+WIN32_USER32_OLD = (
+    "\t\tclass FindWindowA\n"
+    "\t\t\tdef call(args)\n"
+    '\t\t\t\tif args[0] == "RGSS Player"\n'
+    "\t\t\t\t\treturn 42\n"
+    "\t\t\t\telse\n"
+    "\t\t\t\t\treturn 0\n"
+    "\t\t\t\tend\n"
+    "\t\t\tend\n"
+    "\t\tend\n"
+)
+WIN32_USER32_NEW = (
+    WIN32_USER32_OLD
+    + "\t\tFindWindow = FindWindowA\n"
+    + "\n"
+    + "\t\tclass GetDesktopWindow\n"
+    + "\t\t\tdef call(_args)\n"
+    + "\t\t\t\t1\n"
+    + "\t\t\tend\n"
+    + "\t\tend\n"
+    + "\n"
+    + "\t\tclass GetWindowRect\n"
+    + "\t\t\tdef call(args)\n"
+    + "\t\t\t\treturn 0 unless args.length >= 2 && args[1].is_a?(String)\n"
+    + "\t\t\t\trect = [0, 0, 640, 480]\n"
+    + "\t\t\t\tbegin\n"
+    + "\t\t\t\t\trect[2] = Graphics.width\n"
+    + "\t\t\t\t\trect[3] = Graphics.height\n"
+    + "\t\t\t\trescue\n"
+    + "\t\t\t\tend\n"
+    + "\t\t\t\tmemcpy_string(args[1], rect.pack('l4'))\n"
+    + "\t\t\t\t1\n"
+    + "\t\t\tend\n"
+    + "\t\tend\n"
+    + "\n"
+    + "\t\tclass GetSystemMetrics\n"
+    + "\t\t\tdef call(args)\n"
+    + "\t\t\t\tw = 640\n"
+    + "\t\t\t\th = 480\n"
+    + "\t\t\t\tbegin\n"
+    + "\t\t\t\t\tw = Graphics.width\n"
+    + "\t\t\t\t\th = Graphics.height\n"
+    + "\t\t\t\trescue\n"
+    + "\t\t\t\tend\n"
+    + "\t\t\t\tcase args[0].to_i\n"
+    + "\t\t\t\twhen 0, 78 then w\n"
+    + "\t\t\t\twhen 1, 79 then h\n"
+    + "\t\t\t\telse 0\n"
+    + "\t\t\t\tend\n"
+    + "\t\t\tend\n"
+    + "\t\tend\n"
+    + "\n"
+    + "\t\tclass SystemParametersInfo\n"
+    + "\t\t\tdef call(args)\n"
+    + "\t\t\t\treturn 0 unless args.length >= 3 && args[0].to_i == 0x30 && args[2].is_a?(String)\n"
+    + "\t\t\t\trect = [0, 0, 640, 480]\n"
+    + "\t\t\t\tbegin\n"
+    + "\t\t\t\t\trect[2] = Graphics.width\n"
+    + "\t\t\t\t\trect[3] = Graphics.height\n"
+    + "\t\t\t\trescue\n"
+    + "\t\t\t\tend\n"
+    + "\t\t\t\tmemcpy_string(args[2], rect.pack('l4'))\n"
+    + "\t\t\t\t1\n"
+    + "\t\t\tend\n"
+    + "\t\tend\n"
+    + "\t\tSystemParametersInfoA = SystemParametersInfo\n"
+)
+
+WIN32_DLL_OLD = (
+    '\t\tdll = kappatalize(dll.chomp(".dll"))\n'
+    "\t\tfunc = kappatalize(func)\n"
+    "\n"
+    "\t\tif !System.is_windows? or !NATIVE_ON_WINDOWS\n"
+    "\t\t\tif Win32API_Impl.const_defined?(dll)\n"
+    "\t\t\t\tdll_impl = Win32API_Impl.const_get(dll)\n"
+    "\t\t\t\tif dll_impl.const_defined?(func)\n"
+    "\t\t\t\t\t@mkxp_wrap_impl = dll_impl.const_get(func).new\n"
+    "\t\t\t\t\treturn\n"
+    "\t\t\t\tend\n"
+    "\t\t\tend\n"
+    "\t\tend\n"
+)
+WIN32_DLL_NEW = (
+    '\t\tdll_base = File.basename(dll.to_s.tr("\\\\", "/")).sub(/\\.dll\\z/i, "")\n'
+    "\t\tdll = dll_base.empty? ? \"\" : kappatalize(dll_base)\n"
+    "\t\tfunc_str = func.to_s.dup\n"
+    "\t\tfunc = func_str.empty? ? \"\" : kappatalize(func_str)\n"
+    "\n"
+    "\t\tif (!System.is_windows? or !NATIVE_ON_WINDOWS) && dll =~ /\\A[A-Z][A-Za-z0-9_]*\\z/ && func =~ /\\A[A-Z][A-Za-z0-9_]*\\z/\n"
+    "\t\t\tif Win32API_Impl.const_defined?(dll, false)\n"
+    "\t\t\t\tdll_impl = Win32API_Impl.const_get(dll, false)\n"
+    "\t\t\t\tif dll_impl.const_defined?(func, false)\n"
+    "\t\t\t\t\t@mkxp_wrap_impl = dll_impl.const_get(func, false).new\n"
+    "\t\t\t\t\treturn\n"
+    "\t\t\t\tend\n"
+    "\t\t\tend\n"
+    "\t\tend\n"
+)
+
+RGSS3_OLD = (
+    "\t/* Version 3 */\n"
+    "\tif (!verifyHeader(io, 3))\n"
+    "\t\treturn NULL;\n"
+    "\telse\n"
+    "\t\t*claimed = 1;\n"
+    "\n"
+    "\tuint32_t baseMagic;\n"
+    "\n"
+    "\tif (!readUint32(io, baseMagic))\n"
+    "\t\treturn NULL;\n"
+    "\n"
+    "\tbaseMagic = (baseMagic * 9) + 3;\n"
+)
+RGSS3_NEW = (
+    "\t/* Version 3 (standard RGSSAD\\0\\3 or Fux2Pack variant) */\n"
+    "\tchar header[8];\n"
+    "\tif (!IO_READ(io, header, sizeof(header)))\n"
+    "\t\treturn NULL;\n"
+    "\n"
+    '\tconst bool isFux2Pack = (memcmp(header, "Fux2Pack", 8) == 0);\n'
+    '\tconst bool isRgss3 = (memcmp(header, "RGSSAD\\0\\3", 8) == 0);\n'
+    "\tif (!isFux2Pack && !isRgss3)\n"
+    "\t\treturn NULL;\n"
+    "\t*claimed = 1;\n"
+    "\n"
+    "\tuint32_t baseMagic;\n"
+    "\n"
+    "\tif (!readUint32(io, baseMagic))\n"
+    "\t\treturn NULL;\n"
+    "\n"
+    "\tif (!isFux2Pack)\n"
+    "\t\tbaseMagic = (baseMagic * 9) + 3;\n"
+)
 
 WIN32_OLD = (
     "\t\tif TOLERATE_ERRORS\n"
@@ -484,17 +615,26 @@ def patch_binding(source: str) -> str:
 def patch_win32_wrap(source: str) -> str:
     if (
         source.count(WIN32_IMPL_ANCHOR) != 1
+        or source.count(WIN32_USER32_OLD) != 1
         or source.count(WIN32_DLL_OLD) != 1
         or source.count(WIN32_OLD) != 1
         or "module Wfcrypt" in source
         or "module Kernel32" in source
+        or "class SystemParametersInfo" in source
         or "@@frozen_called" in source
     ):
         raise ValueError("MKXP_WIN32_WRAP_SOURCE_INVALID")
     source = source.replace(WIN32_IMPL_ANCHOR, WFCRYPT_IMPL, 1)
+    source = source.replace(WIN32_USER32_OLD, WIN32_USER32_NEW, 1)
     source = source.replace(WIN32_DLL_OLD, WIN32_DLL_NEW, 1)
     source = source.replace(WIN32_OLD, WIN32_NEW, 1)
     return source
+
+
+def patch_rgssad(source: str) -> str:
+    if source.count(RGSS3_OLD) != 1 or "isFux2Pack" in source:
+        raise ValueError("MKXP_RGSSAD_SOURCE_INVALID")
+    return source.replace(RGSS3_OLD, RGSS3_NEW, 1)
 
 
 def patch_filesystem(source: str) -> str:
@@ -550,6 +690,8 @@ def main() -> int:
     filesystem.write_text(patch_filesystem(filesystem.read_text()), encoding="utf-8")
     wasi = root / "mkxp-z/binding-sandbox/wasi.cpp"
     wasi.write_text(patch_wasi(wasi.read_text()), encoding="utf-8")
+    rgssad = root / "mkxp-z/src/crypto/rgssad.cpp"
+    rgssad.write_text(patch_rgssad(rgssad.read_text()), encoding="utf-8")
     preload = root / "mkxp-z/libretro/build/libretro-stage1/preload.zip"
     patch_preload_archive(preload)
     return 0
