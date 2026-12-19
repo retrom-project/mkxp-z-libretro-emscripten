@@ -574,6 +574,78 @@ RGSS3_NEW = (
     "\t\tbaseMagic = (baseMagic * 9) + 3;\n"
 )
 
+CONFIG_INC_OLD = "#include <vector>\n"
+CONFIG_INC_NEW = "#include <sstream>\n#include <vector>\n"
+
+CONFIG_INI_HELPER = r'''namespace retrom_ini {
+static std::string decode_utf16_or_raw(const std::string &raw) {
+    if (raw.size() >= 3 &&
+        (uint8_t)raw[0] == 0xEF && (uint8_t)raw[1] == 0xBB && (uint8_t)raw[2] == 0xBF) {
+        return raw.substr(3);
+    }
+    const bool is_le = raw.size() >= 2 && (uint8_t)raw[0] == 0xFF && (uint8_t)raw[1] == 0xFE;
+    const bool is_be = raw.size() >= 2 && (uint8_t)raw[0] == 0xFE && (uint8_t)raw[1] == 0xFF;
+    if (!is_le && !is_be) {
+        return raw;
+    }
+    std::string out;
+    out.reserve(raw.size() / 2);
+    auto append_utf8 = [&](uint32_t cp) {
+        if (cp <= 0x7F) {
+            out.push_back((char)cp);
+        } else if (cp <= 0x7FF) {
+            out.push_back((char)(0xC0 | (cp >> 6)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0xFFFF) {
+            out.push_back((char)(0xE0 | (cp >> 12)));
+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0x10FFFF) {
+            out.push_back((char)(0xF0 | (cp >> 18)));
+            out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+        }
+    };
+    for (size_t i = 2; i + 1 < raw.size(); i += 2) {
+        uint16_t u = is_le
+            ? (uint16_t)((uint8_t)raw[i] | ((uint16_t)(uint8_t)raw[i + 1] << 8))
+            : (uint16_t)(((uint16_t)(uint8_t)raw[i] << 8) | (uint8_t)raw[i + 1]);
+        uint32_t cp = u;
+        if (u >= 0xD800 && u <= 0xDBFF && i + 3 < raw.size()) {
+            uint16_t low = is_le
+                ? (uint16_t)((uint8_t)raw[i + 2] | ((uint16_t)(uint8_t)raw[i + 3] << 8))
+                : (uint16_t)(((uint16_t)(uint8_t)raw[i + 2] << 8) | (uint8_t)raw[i + 3]);
+            if (low >= 0xDC00 && low <= 0xDFFF) {
+                cp = 0x10000 + (((uint32_t)(u - 0xD800) << 10) | (uint32_t)(low - 0xDC00));
+                i += 2;
+            }
+        }
+        append_utf8(cp);
+    }
+    return out;
+}
+} // namespace retrom_ini
+
+'''
+
+CONFIG_INI_OLD = (
+    "#ifdef MKXPZ_RETRO\n"
+    "        PHYSFSRWBuf buf(iniFile);\n"
+    "        std::istream stream(&buf);\n"
+    "        if (ic.load(stream))\n"
+    "#else\n"
+)
+CONFIG_INI_NEW = (
+    "#ifdef MKXPZ_RETRO\n"
+    "        PHYSFSRWBuf buf(iniFile);\n"
+    "        std::istream rawStream(&buf);\n"
+    "        std::string rawIni((std::istreambuf_iterator<char>(rawStream)), std::istreambuf_iterator<char>());\n"
+    "        std::istringstream stream(retrom_ini::decode_utf16_or_raw(rawIni));\n"
+    "        if (ic.load(stream))\n"
+    "#else\n"
+)
+
 WIN32_OLD = (
     "\t\tif TOLERATE_ERRORS\n"
     '\t\t\tSystem.puts("[Win32API] [#{@dll}:#{@func}] #{args.to_s}") if !@called\n'
@@ -637,6 +709,20 @@ def patch_rgssad(source: str) -> str:
     return source.replace(RGSS3_OLD, RGSS3_NEW, 1)
 
 
+def patch_config(source: str) -> str:
+    if (
+        source.count(CONFIG_INC_OLD) != 1
+        or source.count(CONFIG_INI_OLD) != 1
+        or source.count("void Config::readGameINI() {") != 1
+        or "namespace retrom_ini" in source
+    ):
+        raise ValueError("MKXP_CONFIG_SOURCE_INVALID")
+    source = source.replace(CONFIG_INC_OLD, CONFIG_INC_NEW, 1)
+    source = source.replace("void Config::readGameINI() {", CONFIG_INI_HELPER + "void Config::readGameINI() {", 1)
+    source = source.replace(CONFIG_INI_OLD, CONFIG_INI_NEW, 1)
+    return source
+
+
 def patch_filesystem(source: str) -> str:
     if (
         source.count(FS_DIR_CACHE_OLD) != 1
@@ -692,6 +778,8 @@ def main() -> int:
     wasi.write_text(patch_wasi(wasi.read_text()), encoding="utf-8")
     rgssad = root / "mkxp-z/src/crypto/rgssad.cpp"
     rgssad.write_text(patch_rgssad(rgssad.read_text()), encoding="utf-8")
+    config = root / "mkxp-z/src/config.cpp"
+    config.write_text(patch_config(config.read_text()), encoding="utf-8")
     preload = root / "mkxp-z/libretro/build/libretro-stage1/preload.zip"
     patch_preload_archive(preload)
     return 0

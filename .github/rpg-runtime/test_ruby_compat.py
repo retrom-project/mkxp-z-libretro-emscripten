@@ -177,6 +177,44 @@ class RubyCompatTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "MKXP_RGSSAD_SOURCE_INVALID"):
                 patch.patch_rgssad(invalid)
 
+        cfg_src = (ROOT / "mkxp-z/src/config.cpp").read_text(encoding="utf-8")
+        cfg_patched = patch.patch_config(cfg_src)
+        match = re.search(r"(namespace retrom_ini \{[\s\S]*?\} // namespace retrom_ini)", cfg_patched)
+        self.assertIsNotNone(match)
+        for invalid in (cfg_src.replace(patch.CONFIG_INI_OLD, ""), cfg_patched):
+            with self.assertRaisesRegex(ValueError, "MKXP_CONFIG_SOURCE_INVALID"):
+                patch.patch_config(invalid)
+        harness = (
+            "#include <cassert>\n#include <cstdint>\n#include <string>\n"
+            + match.group(1)
+            + r'''
+int main() {
+    // UTF-16LE BOM Game.ini with RTP=RPGVXAce
+    const char le_raw[] = {'\xFF', '\xFE', '[', 0, 'G', 0, 'a', 0, 'm', 0, 'e', 0, ']', 0, '\r', 0, '\n', 0,
+                           'R', 0, 'T', 0, 'P', 0, '=', 0, 'R', 0, 'P', 0, 'G', 0, 'V', 0, 'X', 0, 'A', 0, 'c', 0, 'e', 0, '\r', 0, '\n', 0};
+    std::string le(le_raw, sizeof(le_raw));
+    assert(retrom_ini::decode_utf16_or_raw(le) == "[Game]\r\nRTP=RPGVXAce\r\n");
+    // UTF-16BE BOM
+    const char be_raw[] = {'\xFE', '\xFF', 0, '[', 0, 'G', 0, 'a', 0, 'm', 0, 'e', 0, ']'};
+    std::string be(be_raw, sizeof(be_raw));
+    assert(retrom_ini::decode_utf16_or_raw(be) == "[Game]");
+    // UTF-8 BOM stripped
+    std::string u8("\xEF\xBB\xBF[Game]\nRTP=RPGVXAce\n");
+    assert(retrom_ini::decode_utf16_or_raw(u8) == "[Game]\nRTP=RPGVXAce\n");
+    // Raw ASCII / Shift-JIS preserved
+    std::string raw("[Game]\nRTP=Standard\n");
+    assert(retrom_ini::decode_utf16_or_raw(raw) == raw);
+    return 0;
+}
+'''
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            cpp = Path(temporary) / "ini_check.cpp"
+            exe = Path(temporary) / "ini_check"
+            cpp.write_text(harness, encoding="utf-8")
+            subprocess.run(["g++", "-std=c++17", "-O2", str(cpp), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
     def test_native_rijndael_cbc_matches_nist_vectors_and_all_block_key_sizes(self):
         patch = module()
         source = (ROOT / "mkxp-z/binding-sandbox/binding-sandbox.cpp").read_text(encoding="utf-8")
