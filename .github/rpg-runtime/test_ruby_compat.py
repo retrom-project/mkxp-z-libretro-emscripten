@@ -124,11 +124,74 @@ class RubyCompatTests(unittest.TestCase):
           decoded = smbuf.delete_suffix("\\x00".b).force_encoding(Encoding::UTF_8)
           raise "sjis decode #{decoded.inspect}" unless decoded == "日本語タイトル"
 
-          # Path-prefixed DLLs (e.g. System/WFExit, Lib/BackgroundRunning) must not raise NameError.
+          # Path-prefixed DLLs (e.g. System/WFExit) must not raise NameError.
           wfexit = Win32API.new('System/WFExit', 'hookExit', 'v', 'l')
           raise 'wfexit call' unless wfexit.call == 0
-          bg = Win32API.new('Lib\\BackgroundRunning.dll', 'Start', 'v', 'l')
-          raise 'bg call' unless bg.call == 0
+          # Lib/BackgroundRunning is implemented and keeps focus/input alive.
+          bg_start = Win32API.new('Lib\\BackgroundRunning.dll', 'Start', 'v', 'l')
+          bg_focus = Win32API.new('Lib/BackgroundRunning', 'OnFocus', 'v', 'l')
+          raise 'bg start' unless bg_start.call == 1 && bg_focus.call == 1
+
+          # WFGallery case-insensitive dispatch (encrypt/decrypt/hash)
+          class Win32API
+            def self._mkxp_hash(algo, src, out, len, raw)
+              ($hash_calls ||= []) << [algo, len, raw]
+              out.setbyte(0, raw ? 0xab : 0x61)
+              true
+            end
+            def self._mkxp_tktk_blend_blt(dst, x, y, src, rx, ry, rw, rh, bt, op)
+              ($tktk_calls ||= []) << [:blend, dst.object_id, x, y, src.object_id, rx, ry, rw, rh, bt, op]
+              true
+            end
+            def self._mkxp_tktk_blur(bmp, r); ($tktk_calls ||= []) << [:blur, r]; true; end
+            def self._mkxp_tktk_change_tone(bmp, r, g, b, s); ($tktk_calls ||= []) << [:tone, r, g, b, s]; true; end
+            def self._mkxp_tktk_clip_mask(dst, m, x, y, o); ($tktk_calls ||= []) << [:clip, x, y, o]; true; end
+            def self._mkxp_tktk_mosaic(bmp, rx, ry, rw, rh, mw, mh); ($tktk_calls ||= []) << [:mosaic, mw, mh]; true; end
+            def self._mkxp_tktk_get_pixels(bmp, buf, sz); buf.setbyte(0, 0x55); true; end
+            def self._mkxp_tktk_set_pixels(bmp, buf, sz); ($tktk_calls ||= []) << [:setpx, sz]; true; end
+            def self._mkxp_tktk_encode_png(bmp, lvl); "\\x89PNG".b; end
+          end
+          class Bitmap
+            attr_reader :width, :height, :inverted
+            def initialize(w, h); @width = w; @height = h; @disposed = false; @inverted = false; end
+            def disposed?; @disposed; end
+            def _kgl_invert; @inverted = true; end
+          end
+          wfg_enc = Win32API.new('WFGallery', 'encrypt', %w(p i i p p l), 'i')
+          wfg_sha = Win32API.new('wfgallery.dll', 'sha512digest', %w(p p l), 'i')
+          wfg_md5b = Win32API.new('WFGALLERY', 'md5hash', %w(p p l), 'i')
+          raise 'wfg_enc' unless wfg_enc.call(buf, 8, 8, iv, key, 32) == 1
+          hout = ("\\x00" * 129).b
+          raise 'wfg_sha' unless wfg_sha.call("abc", hout, 3) == 1 && hout.getbyte(0) == 0x61
+          bout = ("\\x00" * 16).b
+          raise 'wfg_md5b' unless wfg_md5b.call("abc", bout, 3) == 1 && bout.getbyte(0) == 0xab
+          raise 'hash_calls' unless $hash_calls == [[2, 3, false], [0, 3, true]]
+
+          # TKTK_Bitmap / Hn_Rg_Bitmap / Hn_Rx_Bitmap
+          b1 = Bitmap.new(16, 16)
+          b2 = Bitmap.new(8, 8)
+          raise 'tktk blend' unless Win32API.new('tktk_bitmap', 'BlendBlt', 'n i i n i i i i i i', 'i').call(b1.object_id, 1, 2, b2.object_id, 0, 0, 8, 8, 3, 255) == 0
+          raise 'hn invert' unless Win32API.new('hn_rg_bitmap', 'InvertColor', 'n', 'i').call(b1.object_id) == 0 && b1.inverted
+          raise 'hn blur' unless Win32API.new('hn_rx_bitmap', 'Blur', 'n i', 'i').call(b1.object_id, 2) == 0
+          raise 'tktk tone' unless Win32API.new('TKTK_Bitmap', 'ChangeTone', 'n i i i i', 'i').call(b1.object_id, 10, -20, 30, 1) == 0
+          raise 'tktk clip' unless Win32API.new('tktk_bitmap', 'ClipMask', 'n n i i i', 'i').call(b1.object_id, b2.object_id, 0, 0, 0) == 0
+          raise 'tktk mosaic' unless Win32API.new('tktk_bitmap', 'Mosaic', 'n i i i i i i', 'i').call(b1.object_id, 0, 0, 16, 16, 4, 4) == 0
+          pbuf = ("\\x00" * 1024).b
+          raise 'tktk getpx' unless Win32API.new('tktk_bitmap', 'GetPixelData', 'n p i', 'i').call(b1.object_id, pbuf, 1024) == 0 && pbuf.getbyte(0) == 0x55
+          raise 'tktk setpx' unless Win32API.new('tktk_bitmap', 'SetPixelData', 'n p i', 'i').call(b1.object_id, pbuf, 1024) == 0
+          raise 'tktk chgsize' unless Win32API.new('tktk_bitmap', 'ChangeSize', 'n i i', 'i').call(b1.object_id, 32, 24) == 0 && b1.width == 32 && b1.height == 24
+          raise 'tktk addr' unless Win32API.new('tktk_bitmap', 'GetAddress', 'n', 'n').call(b1.object_id) == b1.object_id
+          raise 'tktk ver' unless Win32API.new('tktk_bitmap', 'Version', 'v', 'i').call == 0x00010206
+
+          # Steamworks C API stubs (steam_api & steam_api64)
+          raise 'steam restart' unless Win32API.new('steam_api', 'SteamAPI_RestartAppIfNecessary', 'l', 'i').call(12345) == 0
+          raise 'steam init' unless Win32API.new('steam_api', 'SteamAPI_Init', 'v', 'i').call == 1
+          raise 'steam sub' unless Win32API.new('steam_api64', 'SteamAPI_ISteamApps_BIsSubscribed', 'p', 'i').call(1) == 1
+          ach_out = "\\x00".b
+          raise 'steam setach' unless Win32API.new('steam_api', 'SteamAPI_ISteamUserStats_SetAchievement', 'pp', 'i').call(1, 'ACH_1') == 1
+          raise 'steam getach' unless Win32API.new('steam_api', 'SteamAPI_ISteamUserStats_GetAchievement', 'ppp', 'i').call(1, 'ACH_1', ach_out) == 1 && ach_out.getbyte(0) == 1
+          raise 'steam clrach' unless Win32API.new('steam_api', 'SteamAPI_ISteamUserStats_ClearAchievement', 'pp', 'i').call(1, 'ACH_1') == 1
+          raise 'steam getach2' unless Win32API.new('steam_api', 'SteamAPI_ISteamUserStats_GetAchievement', 'ppp', 'i').call(1, 'ACH_1', ach_out) == 1 && ach_out.getbyte(0) == 0
 
           # Standard User32 window/desktop geometry helpers.
           fw = Win32API.new('user32', 'FindWindow', 'pp', 'l')
@@ -154,9 +217,11 @@ class RubyCompatTests(unittest.TestCase):
         self.assertIn("data.p->pathCache.insert(lowerCase, mixedCase);", fs_patched)
         self.assertIn(patch.FS_WRITE_PARENT_NEW, fs_patched)
         self.assertNotIn(patch.FS_WRITE_PARENT_OLD, fs_patched)
+        self.assertIn(patch.FS_ROOT_FONT_NEW, fs_patched)
         for invalid in (
             fs_src.replace(patch.FS_DIR_CACHE_OLD, ""),
             fs_src.replace(patch.FS_WRITE_PARENT_OLD, ""),
+            fs_src.replace(patch.FS_ROOT_FONT_OLD, ""),
             fs_patched,
         ):
             with self.assertRaisesRegex(ValueError, "MKXP_FILESYSTEM_SOURCE_INVALID"):
@@ -173,7 +238,8 @@ class RubyCompatTests(unittest.TestCase):
         rgssad_src = (ROOT / "mkxp-z/src/crypto/rgssad.cpp").read_text(encoding="utf-8")
         rgssad_patched = patch.patch_rgssad(rgssad_src)
         self.assertIn('memcmp(header, "Fux2Pack", 8) == 0', rgssad_patched)
-        for invalid in (rgssad_src.replace(patch.RGSS3_OLD, ""), rgssad_patched):
+        self.assertIn("retrom_rgssad::recoverAndParseV1", rgssad_patched)
+        for invalid in (rgssad_src.replace(patch.RGSS3_OLD, ""), rgssad_src.replace(patch.RGSS1_OPEN_OLD, ""), rgssad_patched):
             with self.assertRaisesRegex(ValueError, "MKXP_RGSSAD_SOURCE_INVALID"):
                 patch.patch_rgssad(invalid)
 
@@ -212,6 +278,190 @@ int main() {
             cpp = Path(temporary) / "ini_check.cpp"
             exe = Path(temporary) / "ini_check"
             cpp.write_text(harness, encoding="utf-8")
+            subprocess.run(["g++", "-std=c++17", "-O2", str(cpp), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_native_hash_and_tktk_bitmap_and_rgssad_v1_recovery(self):
+        patch = module()
+        source = (ROOT / "mkxp-z/binding-sandbox/binding-sandbox.cpp").read_text(encoding="utf-8")
+        patched = patch.patch_binding(source)
+        hash_match = re.search(r"(namespace retrom_hash \{[\s\S]*?\} // namespace retrom_hash)", patched)
+        tktk_match = re.search(r"(namespace retrom_tktk \{[\s\S]*?\} // namespace retrom_tktk)", patched)
+        self.assertIsNotNone(hash_match)
+        self.assertIsNotNone(tktk_match)
+        harness = (
+            "#include <algorithm>\n#include <cassert>\n#include <cstdint>\n#include <cstring>\n"
+            "#include <string>\n#include <vector>\n#include <zlib.h>\n"
+            + hash_match.group(1)
+            + "\n"
+            + tktk_match.group(1)
+            + r'''
+int main() {
+    // MD5 / SHA-1 / SHA-512 official vectors
+    uint8_t out[129] = {};
+    assert(retrom_hash::compute(0, (const uint8_t *)"", 0, out, 33, false));
+    assert(std::string((char *)out, 32) == "d41d8cd98f00b204e9800998ecf8427e");
+    assert(retrom_hash::compute(0, (const uint8_t *)"abc", 3, out, 33, false));
+    assert(std::string((char *)out, 32) == "900150983cd24fb0d6963f7d28e17f72");
+    assert(retrom_hash::compute(1, (const uint8_t *)"abc", 3, out, 41, false));
+    assert(std::string((char *)out, 40) == "a9993e364706816aba3e25717850c26c9cd0d89d");
+    assert(retrom_hash::compute(2, (const uint8_t *)"abc", 3, out, 129, false));
+    assert(std::string((char *)out, 128) ==
+           "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+           "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+    // Multi-block >128 bytes SHA-512 vector ("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
+    const char *long_msg = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    assert(retrom_hash::compute(2, (const uint8_t *)long_msg, strlen(long_msg), out, 129, false));
+    assert(std::string((char *)out, 128) ==
+           "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018"
+           "501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909");
+
+    // TKTK_Bitmap BlendBlt Multiply (mode 3) with alpha premultiply and out_a=255
+    uint8_t dst[4] = {200, 100, 50, 255};
+    uint8_t src[4] = {128, 255, 128, 255};
+    retrom_tktk::blend_blt(dst, 1, 1, 0, 0, src, 1, 1, 0, 0, 1, 1, 3, 255);
+    assert(dst[0] == (200 * 128) / 255 && dst[1] == 100 && dst[2] == (50 * 128) / 255 && dst[3] == 255);
+
+    // ClipMask: inside multiplies mask alpha, outside multiplies outer alpha
+    uint8_t c_dst[2 * 4] = {10, 20, 30, 200, 40, 50, 60, 200};
+    uint8_t c_msk[1 * 4] = {0, 0, 0, 128};
+    retrom_tktk::clip_mask(c_dst, 2, 1, c_msk, 1, 1, 0, 0, 0);
+    assert(c_dst[3] == (200 * 128) / 255 && c_dst[7] == 0);
+
+    // ChangeTone proportional formula + simplify
+    uint8_t t_px[2 * 4] = {100, 100, 100, 255, 100, 100, 100, 0};
+    retrom_tktk::change_tone(t_px, 2, 1, 128, -128, 0, 1);
+    assert(t_px[0] == 100 + (((255 - 100) * 128) >> 8));
+    assert(t_px[1] == ((100 * 128) >> 8));
+    assert(t_px[2] == 100);
+    assert(t_px[4] == 100); // skipped because alpha==0 and simplify==1
+
+    // RGBA <-> BGRA bottom-up roundtrip
+    uint8_t rgba[2 * 2 * 4] = {
+        1, 2, 3, 4,   5, 6, 7, 8,
+        9, 10, 11, 12, 13, 14, 15, 16,
+    };
+    uint8_t bgra[2 * 2 * 4], back[2 * 2 * 4];
+    retrom_tktk::rgba_to_bgra_bottom_up(rgba, bgra, 2, 2);
+    // Bottom row (9,10,11,12) should be first in BGRA as (11,10,9,12)
+    assert(bgra[0] == 11 && bgra[1] == 10 && bgra[2] == 9 && bgra[3] == 12);
+    retrom_tktk::bgra_bottom_up_to_rgba(bgra, back, 2, 2);
+    assert(std::memcmp(rgba, back, sizeof(rgba)) == 0);
+
+    // PNG encode produces valid PNG signature + IHDR + IDAT + IEND
+    std::vector<uint8_t> png;
+    assert(retrom_tktk::encode_png(rgba, 2, 2, 6, png));
+    assert(png.size() > 33 && png[0] == 0x89 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G');
+    return 0;
+}
+'''
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            cpp = Path(temporary) / "hash_tktk_check.cpp"
+            exe = Path(temporary) / "hash_tktk_check"
+            cpp.write_text(harness, encoding="utf-8")
+            subprocess.run(["g++", "-std=c++17", "-O2", str(cpp), "-lz", "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+        # Verify custom-key RGSSAD v1 auto-recovery standalone
+        rgssad_src = (ROOT / "mkxp-z/src/crypto/rgssad.cpp").read_text(encoding="utf-8")
+        rgssad_patched = patch.patch_rgssad(rgssad_src)
+        rg_match = re.search(r"(namespace retrom_rgssad \{[\s\S]*?\} // namespace retrom_rgssad)", rgssad_patched)
+        self.assertIsNotNone(rg_match)
+        rg_harness = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+typedef int64_t PHYSFS_sint64;
+typedef uint64_t PHYSFS_uint64;
+struct PHYSFS_Io {
+    const uint8_t *buf;
+    int64_t len;
+    int64_t pos;
+    PHYSFS_sint64 (*read)(PHYSFS_Io *io, void *dst, PHYSFS_uint64 n);
+    int (*seek)(PHYSFS_Io *io, PHYSFS_uint64 off);
+    PHYSFS_sint64 (*tell)(PHYSFS_Io *io);
+    PHYSFS_sint64 (*length)(PHYSFS_Io *io);
+};
+static PHYSFS_sint64 mem_read(PHYSFS_Io *io, void *dst, PHYSFS_uint64 n) {
+    int64_t avail = io->len - io->pos;
+    if (avail <= 0) return 0;
+    if ((int64_t)n > avail) n = (PHYSFS_uint64)avail;
+    std::memcpy(dst, io->buf + io->pos, n);
+    io->pos += (int64_t)n;
+    return (PHYSFS_sint64)n;
+}
+static int mem_seek(PHYSFS_Io *io, PHYSFS_uint64 off) {
+    if ((int64_t)off > io->len) return 0;
+    io->pos = (int64_t)off;
+    return 1;
+}
+static PHYSFS_sint64 mem_tell(PHYSFS_Io *io) { return io->pos; }
+static PHYSFS_sint64 mem_length(PHYSFS_Io *io) { return io->len; }
+#define IO_READ(io, dest, size) ((io)->read((io), (dest), (size)) == (PHYSFS_sint64)(size))
+static bool readUint32(PHYSFS_Io *io, uint32_t &result) {
+    uint8_t b[4];
+    if (io->read(io, b, 4) != 4) return false;
+    result = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    return true;
+}
+static inline uint32_t advanceMagic(uint32_t &magic) { uint32_t old = magic; magic = magic * 7 + 3; return old; }
+template <typename K, typename V> struct BoostHash : std::map<K, V> { void insert(const K &k, const V &v) { (*this)[k] = v; } };
+template <typename K> using BoostSet = std::set<K>;
+struct RGSS_entryData { int64_t offset; uint64_t size; uint32_t startMagic; };
+struct RGSS_archiveData { BoostHash<std::string, RGSS_entryData> entryHash; BoostHash<std::string, BoostSet<std::string>> dirHash; };
+static void processDirectories(RGSS_archiveData *, BoostSet<std::string> &, char *, uint32_t) {}
+''' + rg_match.group(1) + r'''
+static std::vector<uint8_t> build_archive(uint32_t init_magic, const std::vector<std::pair<std::string, std::string>> &files) {
+    std::vector<uint8_t> out = {'R','G','S','S','A','D',0,1};
+    uint32_t m = init_magic;
+    auto push_u32 = [&](uint32_t v) {
+        out.push_back(v & 0xff); out.push_back((v >> 8) & 0xff);
+        out.push_back((v >> 16) & 0xff); out.push_back((v >> 24) & 0xff);
+    };
+    for (const auto &kv : files) {
+        push_u32((uint32_t)kv.first.size() ^ advanceMagic(m));
+        for (char c : kv.first) out.push_back((uint8_t)((uint8_t)c ^ (advanceMagic(m) & 0xff)));
+        push_u32((uint32_t)kv.second.size() ^ advanceMagic(m));
+        uint32_t fm = m;
+        for (size_t i = 0; i < kv.second.size(); ++i) {
+            uint8_t kbyte = (uint8_t)((fm >> ((i % 4) * 8)) & 0xff);
+            out.push_back((uint8_t)kv.second[i] ^ kbyte);
+            if ((i % 4) == 3) advanceMagic(fm);
+        }
+    }
+    return out;
+}
+int main() {
+    auto custom = build_archive(0x8640060cu, {{"Data\\Actors.rxdata", "hello"}, {"Graphics\\Titles\\001.png", "world123"}});
+    PHYSFS_Io io{custom.data(), (int64_t)custom.size(), 0, mem_read, mem_seek, mem_tell, mem_length};
+    retrom_rgssad::BufferedIo bio(&io, io.len);
+    RGSS_archiveData data;
+    assert(!retrom_rgssad::tryParseV1(bio, 0xDEADCAFEu, &data));
+    uint32_t rec = 0;
+    assert(retrom_rgssad::recoverAndParseV1(bio, &data, rec));
+    assert(rec == 0x8640060cu);
+    assert(data.entryHash.count("Data/Actors.rxdata") == 1 && data.entryHash["Data/Actors.rxdata"].size == 5);
+    assert(data.entryHash.count("Graphics/Titles/001.png") == 1 && data.entryHash["Graphics/Titles/001.png"].size == 8);
+    // Standard key still works directly in a single pass
+    auto std_arch = build_archive(0xDEADCAFEu, {{"Data\\Scripts.rxdata", "abc"}});
+    PHYSFS_Io io2{std_arch.data(), (int64_t)std_arch.size(), 0, mem_read, mem_seek, mem_tell, mem_length};
+    retrom_rgssad::BufferedIo bio2(&io2, io2.len);
+    RGSS_archiveData data2;
+    assert(retrom_rgssad::tryParseV1(bio2, 0xDEADCAFEu, &data2));
+    assert(data2.entryHash.count("Data/Scripts.rxdata") == 1);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temporary:
+            cpp = Path(temporary) / "rgssad_check.cpp"
+            exe = Path(temporary) / "rgssad_check"
+            cpp.write_text(rg_harness, encoding="utf-8")
             subprocess.run(["g++", "-std=c++17", "-O2", str(cpp), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 
@@ -289,6 +539,271 @@ int main() {
             cpp.write_text(harness, encoding="utf-8")
             subprocess.run(["g++", "-std=c++17", "-O2", str(cpp), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
+
+    def test_native_hash_and_tktk_bitmap_and_rgssad_v1_recovery(self):
+        patch = module()
+        source = (ROOT / "mkxp-z/binding-sandbox/binding-sandbox.cpp").read_text(encoding="utf-8")
+        patched = patch.patch_binding(source)
+        hash_match = re.search(r"(namespace retrom_hash \{[\s\S]*?\} // namespace retrom_hash)", patched)
+        tktk_match = re.search(r"(namespace retrom_tktk \{[\s\S]*?\} // namespace retrom_tktk)", patched)
+        self.assertIsNotNone(hash_match)
+        self.assertIsNotNone(tktk_match)
+        harness = (
+            "#include <algorithm>\n#include <cassert>\n#include <cstdint>\n#include <cstring>\n"
+            "#include <string>\n#include <vector>\n#include <zlib.h>\n"
+            + hash_match.group(1)
+            + "\n"
+            + tktk_match.group(1)
+            + r'''
+int main() {
+    // MD5 / SHA-1 / SHA-512 official vectors
+    uint8_t out[129] = {};
+    assert(retrom_hash::compute(0, (const uint8_t *)"", 0, out, 33, false));
+    assert(std::string((char *)out, 32) == "d41d8cd98f00b204e9800998ecf8427e");
+    assert(retrom_hash::compute(0, (const uint8_t *)"abc", 3, out, 33, false));
+    assert(std::string((char *)out, 32) == "900150983cd24fb0d6963f7d28e17f72");
+    assert(retrom_hash::compute(1, (const uint8_t *)"abc", 3, out, 41, false));
+    assert(std::string((char *)out, 40) == "a9993e364706816aba3e25717850c26c9cd0d89d");
+    assert(retrom_hash::compute(2, (const uint8_t *)"abc", 3, out, 129, false));
+    assert(std::string((char *)out, 128) ==
+           "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+           "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+    // Multi-block >128 bytes SHA-512 vector ("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
+    const char *long_msg = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    assert(retrom_hash::compute(2, (const uint8_t *)long_msg, strlen(long_msg), out, 129, false));
+    assert(std::string((char *)out, 128) ==
+           "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018"
+           "501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909");
+
+    // TKTK_Bitmap BlendBlt Multiply (mode 3) with alpha premultiply and out_a=255
+    uint8_t dst[4] = {200, 100, 50, 255};
+    uint8_t src[4] = {128, 255, 128, 255};
+    retrom_tktk::blend_blt(dst, 1, 1, 0, 0, src, 1, 1, 0, 0, 1, 1, 3, 255);
+    assert(dst[0] == (200 * 128) / 255 && dst[1] == 100 && dst[2] == (50 * 128) / 255 && dst[3] == 255);
+
+    // ClipMask: inside multiplies mask alpha, outside multiplies outer alpha
+    uint8_t c_dst[2 * 4] = {10, 20, 30, 200, 40, 50, 60, 200};
+    uint8_t c_msk[1 * 4] = {0, 0, 0, 128};
+    retrom_tktk::clip_mask(c_dst, 2, 1, c_msk, 1, 1, 0, 0, 0);
+    assert(c_dst[3] == (200 * 128) / 255 && c_dst[7] == 0);
+
+    // ChangeTone proportional formula + simplify
+    uint8_t t_px[2 * 4] = {100, 100, 100, 255, 100, 100, 100, 0};
+    retrom_tktk::change_tone(t_px, 2, 1, 128, -128, 0, 1);
+    assert(t_px[0] == 100 + (((255 - 100) * 128) >> 8));
+    assert(t_px[1] == ((100 * 128) >> 8));
+    assert(t_px[2] == 100);
+    assert(t_px[4] == 100); // skipped because alpha==0 and simplify==1
+
+    // RGBA <-> BGRA bottom-up roundtrip
+    uint8_t rgba[2 * 2 * 4] = {
+        1, 2, 3, 4,   5, 6, 7, 8,
+        9, 10, 11, 12, 13, 14, 15, 16,
+    };
+    uint8_t bgra[2 * 2 * 4], back[2 * 2 * 4];
+    retrom_tktk::rgba_to_bgra_bottom_up(rgba, bgra, 2, 2);
+    // Bottom row (9,10,11,12) should be first in BGRA as (11,10,9,12)
+    assert(bgra[0] == 11 && bgra[1] == 10 && bgra[2] == 9 && bgra[3] == 12);
+    retrom_tktk::bgra_bottom_up_to_rgba(bgra, back, 2, 2);
+    assert(std::memcmp(rgba, back, sizeof(rgba)) == 0);
+
+    // PNG encode produces valid PNG signature + IHDR + IDAT + IEND
+    std::vector<uint8_t> png;
+    assert(retrom_tktk::encode_png(rgba, 2, 2, 6, png));
+    assert(png.size() > 33 && png[0] == 0x89 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G');
+    return 0;
+}
+'''
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            cpp = Path(temporary) / "hash_tktk_check.cpp"
+            exe = Path(temporary) / "hash_tktk_check"
+            cpp.write_text(harness, encoding="utf-8")
+            subprocess.run(["g++", "-std=c++17", "-O2", str(cpp), "-lz", "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+        # Verify custom-key RGSSAD v1 auto-recovery standalone
+        rgssad_src = (ROOT / "mkxp-z/src/crypto/rgssad.cpp").read_text(encoding="utf-8")
+        rgssad_patched = patch.patch_rgssad(rgssad_src)
+        rg_match = re.search(r"(namespace retrom_rgssad \{[\s\S]*?\} // namespace retrom_rgssad)", rgssad_patched)
+        self.assertIsNotNone(rg_match)
+        rg_harness = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+typedef int64_t PHYSFS_sint64;
+typedef uint64_t PHYSFS_uint64;
+struct PHYSFS_Io {
+    const uint8_t *buf;
+    int64_t len;
+    int64_t pos;
+    PHYSFS_sint64 (*read)(PHYSFS_Io *io, void *dst, PHYSFS_uint64 n);
+    int (*seek)(PHYSFS_Io *io, PHYSFS_uint64 off);
+    PHYSFS_sint64 (*tell)(PHYSFS_Io *io);
+    PHYSFS_sint64 (*length)(PHYSFS_Io *io);
+};
+static PHYSFS_sint64 mem_read(PHYSFS_Io *io, void *dst, PHYSFS_uint64 n) {
+    int64_t avail = io->len - io->pos;
+    if (avail <= 0) return 0;
+    if ((int64_t)n > avail) n = (PHYSFS_uint64)avail;
+    std::memcpy(dst, io->buf + io->pos, n);
+    io->pos += (int64_t)n;
+    return (PHYSFS_sint64)n;
+}
+static int mem_seek(PHYSFS_Io *io, PHYSFS_uint64 off) {
+    if ((int64_t)off > io->len) return 0;
+    io->pos = (int64_t)off;
+    return 1;
+}
+static PHYSFS_sint64 mem_tell(PHYSFS_Io *io) { return io->pos; }
+static PHYSFS_sint64 mem_length(PHYSFS_Io *io) { return io->len; }
+#define IO_READ(io, dest, size) ((io)->read((io), (dest), (size)) == (PHYSFS_sint64)(size))
+static bool readUint32(PHYSFS_Io *io, uint32_t &result) {
+    uint8_t b[4];
+    if (io->read(io, b, 4) != 4) return false;
+    result = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    return true;
+}
+static inline uint32_t advanceMagic(uint32_t &magic) { uint32_t old = magic; magic = magic * 7 + 3; return old; }
+template <typename K, typename V> struct BoostHash : std::map<K, V> { void insert(const K &k, const V &v) { (*this)[k] = v; } };
+template <typename K> using BoostSet = std::set<K>;
+struct RGSS_entryData { int64_t offset; uint64_t size; uint32_t startMagic; };
+struct RGSS_archiveData { BoostHash<std::string, RGSS_entryData> entryHash; BoostHash<std::string, BoostSet<std::string>> dirHash; };
+static void processDirectories(RGSS_archiveData *, BoostSet<std::string> &, char *, uint32_t) {}
+''' + rg_match.group(1) + r'''
+static std::vector<uint8_t> build_archive(uint32_t init_magic, const std::vector<std::pair<std::string, std::string>> &files) {
+    std::vector<uint8_t> out = {'R','G','S','S','A','D',0,1};
+    uint32_t m = init_magic;
+    auto push_u32 = [&](uint32_t v) {
+        out.push_back(v & 0xff); out.push_back((v >> 8) & 0xff);
+        out.push_back((v >> 16) & 0xff); out.push_back((v >> 24) & 0xff);
+    };
+    for (const auto &kv : files) {
+        push_u32((uint32_t)kv.first.size() ^ advanceMagic(m));
+        for (char c : kv.first) out.push_back((uint8_t)((uint8_t)c ^ (advanceMagic(m) & 0xff)));
+        push_u32((uint32_t)kv.second.size() ^ advanceMagic(m));
+        uint32_t fm = m;
+        for (size_t i = 0; i < kv.second.size(); ++i) {
+            uint8_t kbyte = (uint8_t)((fm >> ((i % 4) * 8)) & 0xff);
+            out.push_back((uint8_t)kv.second[i] ^ kbyte);
+            if ((i % 4) == 3) advanceMagic(fm);
+        }
+    }
+    return out;
+}
+int main() {
+    auto custom = build_archive(0x8640060cu, {{"Data\\Actors.rxdata", "hello"}, {"Graphics\\Titles\\001.png", "world123"}});
+    PHYSFS_Io io{custom.data(), (int64_t)custom.size(), 0, mem_read, mem_seek, mem_tell, mem_length};
+    retrom_rgssad::BufferedIo bio(&io, io.len);
+    RGSS_archiveData data;
+    assert(!retrom_rgssad::tryParseV1(bio, 0xDEADCAFEu, &data));
+    uint32_t rec = 0;
+    assert(retrom_rgssad::recoverAndParseV1(bio, &data, rec));
+    assert(rec == 0x8640060cu);
+    assert(data.entryHash.count("Data/Actors.rxdata") == 1 && data.entryHash["Data/Actors.rxdata"].size == 5);
+    assert(data.entryHash.count("Graphics/Titles/001.png") == 1 && data.entryHash["Graphics/Titles/001.png"].size == 8);
+    // Standard key still works directly in a single pass
+    auto std_arch = build_archive(0xDEADCAFEu, {{"Data\\Scripts.rxdata", "abc"}});
+    PHYSFS_Io io2{std_arch.data(), (int64_t)std_arch.size(), 0, mem_read, mem_seek, mem_tell, mem_length};
+    retrom_rgssad::BufferedIo bio2(&io2, io2.len);
+    RGSS_archiveData data2;
+    assert(retrom_rgssad::tryParseV1(bio2, 0xDEADCAFEu, &data2));
+    assert(data2.entryHash.count("Data/Scripts.rxdata") == 1);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temporary:
+            cpp = Path(temporary) / "rgssad_check.cpp"
+            exe = Path(temporary) / "rgssad_check"
+            cpp.write_text(rg_harness, encoding="utf-8")
+            subprocess.run(["g++", "-std=c++17", "-O2", str(cpp), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_ruby18_top_self_string_aset_and_magic_coding(self) -> None:
+        patch = module()
+        patched = patch.patch_binding((ROOT / "mkxp-z/binding-sandbox/binding-sandbox.cpp").read_text(encoding="utf-8"))
+        self.assertNotIn("top_self = SANDBOX_NIL;", patched)
+        self.assertIn('SANDBOX_AWAIT_R(top_self, rb_eval_string, "self");', patched)
+        self.assertIn("retrom_strip_ruby18_magic_coding", patched)
+        self.assertIn("_retrom_orig_aset", patched)
+
+        # Verify C++ retrom_strip_ruby18_magic_coding behavior
+        helper_start = patched.index("static void retrom_strip_ruby18_magic_coding")
+        helper_end = patched.index("void sandbox_binding_init::operator()()", helper_start)
+        helper_cpp = patched[helper_start:helper_end]
+        cpp_harness = (
+            "#include <cassert>\n#include <cstring>\n#include <string>\n"
+            + helper_cpp
+            + r'''
+int main() {
+    auto run = [](std::string s) {
+        retrom_strip_ruby18_magic_coding(s.data());
+        return s;
+    };
+    assert(run("# coding: utf-8\nx = 1\n") == "# _oding: utf-8\nx = 1\n");
+    assert(run("# -*- encoding: utf-8 -*-\n") == "# -*- en_oding: utf-8 -*-\n");
+    assert(run("#!/usr/bin/ruby\n# coding = utf-8\n") == "#!/usr/bin/ruby\n# _oding = utf-8\n");
+    assert(run("\xEF\xBB\xBF# coding: utf-8\n") == "\xEF\xBB\xBF# _oding: utf-8\n");
+    assert(run("# normal comment\n# coding: utf-8\n") == "# normal comment\n# coding: utf-8\n");
+    return 0;
+}
+'''
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            cpp = Path(temporary) / "coding_check.cpp"
+            exe = Path(temporary) / "coding_check"
+            cpp.write_text(cpp_harness, encoding="utf-8")
+            subprocess.run(["g++", "-std=c++17", "-O2", str(cpp), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+        # Verify Ruby 1.8 String#[]= integer byte assignment semantics
+        ruby_test = r'''
+class String
+  unless method_defined?(:_retrom_orig_aset)
+    alias_method :_retrom_orig_aset, :[]=
+    def []=(*args)
+      if args.length == 2 && args[0].is_a?(Integer) && args[1].is_a?(Integer)
+        idx = args[0]
+        val = args[1] & 0xff
+        if idx == bytesize
+          self << val
+        else
+          setbyte(idx, val)
+        end
+        return args[1]
+      elsif args.length >= 2 && args[-1].is_a?(Integer)
+        val = args[-1]
+        b = val & 0xff
+        ch = (encoding == Encoding::ASCII_8BIT || b >= 128) ? b.chr(Encoding::ASCII_8BIT) : b.chr(encoding)
+        args[-1] = ch
+        _retrom_orig_aset(*args)
+        return val
+      end
+      _retrom_orig_aset(*args)
+    end
+  end
+end
+s = "\x00".b * 32
+raise unless (s[26] = 0xfa) == 0xfa && s.getbyte(26) == 0xfa
+s[-1] = 0x05
+raise unless s.getbyte(31) == 0x05
+s[32] = 0x41
+raise unless s.bytesize == 33 && s.getbyte(32) == 0x41
+s[0, 2] = 0x42
+raise unless s.getbyte(0) == 0x42 && s.bytesize == 32
+s[0] = "XY"
+raise unless s.byteslice(0, 2) == "XY"
+'''
+        subprocess.run(["ruby", "-e", ruby_test], check=True)
+
+        # Verify Kernel32::RtlZeroMemory is wired in win32_wrap.rb
+        wrapped = patch.patch_win32_wrap((ROOT / "mkxp-z/scripts/preload/win32_wrap.rb").read_text(encoding="utf-8"))
+        self.assertIn("class RtlZeroMemory", wrapped)
 
 
 if __name__ == "__main__":
