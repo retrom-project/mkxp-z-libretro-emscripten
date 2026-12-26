@@ -31,6 +31,10 @@ on:
       - .github/rpg-runtime/patch-cjk-fonts.py
       - .github/rpg-runtime/patch-game-editor.py
       - .github/rpg-runtime/game-editor.rb
+      - .github/rpg-runtime/patch-text-hook.py
+      - .github/rpg-runtime/retrom-text-hook.h
+      - .github/rpg-runtime/retrom-text-hook.cpp
+      - .github/rpg-runtime/text-hook.rb
       - .github/rpg-runtime/physfs-metadata-stat.patch
       - retrom-fork.json
       - mkxp-z

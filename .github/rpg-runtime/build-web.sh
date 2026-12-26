@@ -71,6 +71,7 @@ build_core() {
   python3 "$source_root/.github/rpg-runtime/patch-ruby-compat.py" --source "$source_root"
   python3 "$source_root/.github/rpg-runtime/patch-cjk-fonts.py" --source "$source_root"
   python3 "$source_root/.github/rpg-runtime/patch-game-editor.py" --source "$source_root"
+  python3 "$source_root/.github/rpg-runtime/patch-text-hook.py" --source "$source_root"
 
   cat > "$work/cross.ini" <<EOF
 [binaries]
