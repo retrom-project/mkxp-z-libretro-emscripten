@@ -1073,44 +1073,4 @@ bool translate_id(
     return translate_text_impl(g_state, fallback, output, 0);
 }
 
-void record_translated_value(
-    std::unordered_set<std::string> &translated_values,
-    const std::string &val,
-    const std::string *source_key
-) {
-    translated_values.insert(val);
-    const std::string norm_val = normalize_crlf(val);
-    if (norm_val != val) {
-        translated_values.insert(norm_val);
-    }
-    if (norm_val.find('\n') == std::string::npos) {
-        return;
-    }
-    // Also record individual translated lines of multi-line values (when they differ
-    // from the source lines) so split 101/401 event lines stay idempotent at runtime.
-    std::unordered_set<std::string> source_lines;
-    if (source_key != nullptr) {
-        const std::string norm_key = normalize_crlf(*source_key);
-        size_t pos = 0;
-        while (pos <= norm_key.size()) {
-            const size_t nl = norm_key.find('\n', pos);
-            const size_t end = (nl == std::string::npos) ? norm_key.size() : nl;
-            source_lines.insert(norm_key.substr(pos, end - pos));
-            if (nl == std::string::npos) break;
-            pos = nl + 1;
-        }
-    }
-    size_t pos = 0;
-    while (pos <= norm_val.size()) {
-        const size_t nl = norm_val.find('\n', pos);
-        const size_t end = (nl == std::string::npos) ? norm_val.size() : nl;
-        const std::string line = norm_val.substr(pos, end - pos);
-        if (line.size() >= 2 && source_lines.find(line) == source_lines.end()) {
-            translated_values.insert(line);
-        }
-        if (nl == std::string::npos) break;
-        pos = nl + 1;
-    }
-}
-
 } // namespace retrom_text_hook
