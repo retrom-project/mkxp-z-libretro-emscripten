@@ -98,11 +98,16 @@ class MkxpTextHookTests(unittest.TestCase):
         self.assertLess(eval_section.index("disable_syntax_transform_for_next_eval"), eval_section.index("mkxp_text_hook_ruby_bytes"))
         self.assertLess(eval_section.index("mkxp_text_hook_ruby_bytes"), eval_section.index("reset_syntax_transform_for_next_eval"))
 
-        # Ensure patch-cjk-fonts.py composes cleanly and references retrom_text_hook_font_priority
+        # Ensure patch-cjk-fonts.py composes cleanly with patch-startup.py and wires extFallback + font_priority
+        font_src = (ROOT / "mkxp-z/src/display/font.cpp").read_text(encoding="utf-8")
+        font_patched = cjk_fonts.patch_font(startup.patch_font_scan(startup.patch_font(font_src)))
+        self.assertIn('std::getenv("RETROM_FALLBACK_FONT_PATH")', font_patched)
+        self.assertIn("SharedFontState::getExternalFallbackFont", font_patched)
         bitmap_src = (ROOT / "mkxp-z/src/display/bitmap.cpp").read_text(encoding="utf-8")
         bitmap_patched = cjk_fonts.patch_bitmap(bitmap_src)
         self.assertIn("retrom_text_hook_font_priority", bitmap_patched)
         self.assertIn("isCjkPriorityCodepoint", bitmap_patched)
+        self.assertIn("getExternalFallbackSdlFont", bitmap_patched)
 
         # Ensure build-web.sh wires patch-text-hook.py in build_core()
         build_web = (RECIPE / "build-web.sh").read_text(encoding="utf-8")
