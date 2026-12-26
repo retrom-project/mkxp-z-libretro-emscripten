@@ -113,7 +113,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_release_push_paths_cover_all_core_cache_inputs(self) -> None:
         workflow = (ROOT / ".github/workflows/rpg-runtime-release.yml").read_text(encoding="utf-8")
         cache = (ROOT / ".github/rpg-runtime/build-cache.py").read_text(encoding="utf-8")
-        for name in ("patch-cjk-fonts.py", "patch-game-editor.py", "game-editor.rb"):
+        for name in (
+            "patch-cjk-fonts.py",
+            "patch-game-editor.py",
+            "game-editor.rb",
+            "patch-text-hook.py",
+            "retrom-text-hook.h",
+            "retrom-text-hook.cpp",
+            "text-hook.rb",
+        ):
             self.assertIn(f".github/rpg-runtime/{name}", cache)
             self.assertIn(f".github/rpg-runtime/{name}", workflow)
 

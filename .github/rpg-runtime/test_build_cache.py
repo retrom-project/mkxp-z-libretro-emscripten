@@ -54,7 +54,9 @@ class BuildCacheTests(unittest.TestCase):
             for name in ("patch-runtime.py", "mkxp-deterministic-bindings.patch", "patch-ruby.py",
                          "ruby-try-catch-unwind.patch", "patch-build-memory.py", "patch-startup.py",
                          "patch-binding-cleanup.py", "patch-ruby-compat.py", "patch-cjk-fonts.py",
-                         "patch-game-editor.py", "game-editor.rb", "physfs-metadata-stat.patch"):
+                         "patch-game-editor.py", "game-editor.rb", "patch-text-hook.py",
+                         "retrom-text-hook.h", "retrom-text-hook.cpp", "text-hook.rb",
+                         "physfs-metadata-stat.patch"):
                 (recipe / name).write_bytes(b"recipe")
             script = (
                 "stage1_image=locked\nemscripten_image=locked\n"
@@ -71,6 +73,13 @@ class BuildCacheTests(unittest.TestCase):
             (recipe / "patch-game-editor.py").write_bytes(b"updated patch")
             self.assertEqual(cache.stage1_key(root), stage1)
             self.assertNotEqual(cache.core_key(root), core_after_rb)
+            core_after_editor = cache.core_key(root)
+            for th_name in ("patch-text-hook.py", "retrom-text-hook.h", "retrom-text-hook.cpp", "text-hook.rb"):
+                (recipe / th_name).write_bytes(b"updated " + th_name.encode())
+                self.assertEqual(cache.stage1_key(root), stage1)
+                next_core = cache.core_key(root)
+                self.assertNotEqual(next_core, core_after_editor)
+                core_after_editor = next_core
 
     def test_ruby_translation_units_do_not_form_a_giant_lto_module(self):
         spec = importlib.util.spec_from_file_location("memory", Path(__file__).with_name("patch-build-memory.py"))

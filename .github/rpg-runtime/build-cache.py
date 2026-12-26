@@ -93,6 +93,10 @@ def core_key(source: Path) -> str:
         "cjk_fonts_patch": digest(source / ".github/rpg-runtime/patch-cjk-fonts.py"),
         "game_editor_patch": digest(source / ".github/rpg-runtime/patch-game-editor.py"),
         "game_editor_ruby": digest(source / ".github/rpg-runtime/game-editor.rb"),
+        "text_hook_patch": digest(source / ".github/rpg-runtime/patch-text-hook.py"),
+        "text_hook_header": digest(source / ".github/rpg-runtime/retrom-text-hook.h"),
+        "text_hook_source": digest(source / ".github/rpg-runtime/retrom-text-hook.cpp"),
+        "text_hook_ruby": digest(source / ".github/rpg-runtime/text-hook.rb"),
         "zip_stat_patch": digest(source / ".github/rpg-runtime/physfs-metadata-stat.patch"),
     }
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()

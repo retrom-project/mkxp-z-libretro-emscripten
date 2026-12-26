@@ -150,6 +150,84 @@ def patch_font(source: str) -> str:
         raise ValueError("MKXP_CJK_FONT_SOURCE_INVALID")
     source = source.replace(ANCHOR, replacement, 1)
 
+    include_anchor = "#include <unordered_map>\n"
+    include_replacement = (
+        "#include <unordered_map>\n"
+        "#include <cstdio>\n"
+        "#include <cstdlib>\n"
+        "#include <vector>\n"
+    )
+    private_ctor_anchor = (
+        "\tSharedFontStatePrivate()\n"
+        "\t{\n"
+        "\t\tMKXPZ_FORCED_ASSERT(!FT_Init_FreeType(&library));\n"
+        "\t}\n"
+        "\n"
+        "\t~SharedFontStatePrivate()\n"
+        "\t{\n"
+        "\t\tppem_to_font.clear();\n"
+        "\t\tFT_Done_FreeType(library);\n"
+        "\t}\n"
+    )
+    private_ctor_replacement = (
+        "\tbool extFallbackLoaded = false;\n"
+        "\tstd::vector<uint8_t> extFallbackData;\n"
+        "\n"
+        "\tbool ensureExtFallbackLoaded() noexcept\n"
+        "\t{\n"
+        "\t\tif (extFallbackLoaded)\n"
+        "\t\t\treturn !extFallbackData.empty();\n"
+        "\t\textFallbackLoaded = true;\n"
+        "\t\tconst char *path = std::getenv(\"RETROM_FALLBACK_FONT_PATH\");\n"
+        "\t\tif (!path || path[0] == '\\0')\n"
+        "\t\t\treturn false;\n"
+        "\t\tstd::FILE *fp = std::fopen(path, \"rb\");\n"
+        "\t\tif (!fp)\n"
+        "\t\t\treturn false;\n"
+        "\t\tstatic const size_t kMaxExtFontBytes = 64u * 1024u * 1024u;\n"
+        "\t\tstd::vector<uint8_t> bytes;\n"
+        "\t\tuint8_t chunk[65536];\n"
+        "\t\tfor (;;)\n"
+        "\t\t{\n"
+        "\t\t\tconst size_t n = std::fread(chunk, 1, sizeof(chunk), fp);\n"
+        "\t\t\tif (n > 0)\n"
+        "\t\t\t{\n"
+        "\t\t\t\tif (bytes.size() + n > kMaxExtFontBytes)\n"
+        "\t\t\t\t{\n"
+        "\t\t\t\t\tstd::fclose(fp);\n"
+        "\t\t\t\t\treturn false;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t\tbytes.insert(bytes.end(), chunk, chunk + n);\n"
+        "\t\t\t}\n"
+        "\t\t\tif (n < sizeof(chunk))\n"
+        "\t\t\t{\n"
+        "\t\t\t\tif (std::ferror(fp))\n"
+        "\t\t\t\t{\n"
+        "\t\t\t\t\tstd::fclose(fp);\n"
+        "\t\t\t\t\treturn false;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t\tbreak;\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t\tstd::fclose(fp);\n"
+        "\t\tif (bytes.size() < 12)\n"
+        "\t\t\treturn false;\n"
+        "\t\textFallbackData = std::move(bytes);\n"
+        "\t\treturn true;\n"
+        "\t}\n"
+        "\n"
+        "\tSharedFontStatePrivate()\n"
+        "\t{\n"
+        "\t\tMKXPZ_FORCED_ASSERT(!FT_Init_FreeType(&library));\n"
+        "\t}\n"
+        "\n"
+        "\t~SharedFontStatePrivate()\n"
+        "\t{\n"
+        "\t\tppem_to_font.clear();\n"
+        "\t\tFT_Done_FreeType(library);\n"
+        "\t\textFallbackData.clear();\n"
+        "\t}\n"
+    )
     get_font_anchor = (
         "\tif (family.empty())\n"
         "\t\tfamily = p->defaultFamily;\n"
@@ -168,7 +246,16 @@ def patch_font(source: str) -> str:
         "\t}\n"
     )
     get_font_replacement = (
-        "\tif (family == \"\\x01\")\n"
+        "\tif (family == \"\\x02\")\n"
+        "\t{\n"
+        "#ifdef MKXPZ_RETRO\n"
+        "\t\tif (!p->ensureExtFallbackLoaded())\n"
+        "\t\t\treturn nullptr;\n"
+        "#else\n"
+        "\t\treturn nullptr;\n"
+        "#endif\n"
+        "\t}\n"
+        "\telse if (family == \"\\x01\")\n"
         "\t{\n"
         "\t\tfamily = \"\";\n"
         "\t}\n"
@@ -185,10 +272,60 @@ def patch_font(source: str) -> str:
         "\t/* Find out if the font asset exists */\n"
         "\tconst FontSet &req = p->sets[family];\n"
         "\n"
-        "\tif (family.empty() || req->empty())\n"
+        "\tif (family != \"\\x02\" && (family.empty() || req->empty()))\n"
         "\t{\n"
         "\t\t/* Doesn't exist; use built-in font */\n"
         "\t\tfamily = \"\";\n"
+        "\t}\n"
+    )
+    open_face_anchor = (
+        "#ifdef MKXPZ_RETRO\n"
+        "\tboost::optional<SharedFontStatePrivate::PoolEntry> entry;\n"
+        "\tif (family.empty())\n"
+        "\t{\n"
+        "\t\tentry = SharedFontStatePrivate::PoolEntry();\n"
+        "\t\tif (FT_New_Memory_Face(p->library, BNDL_F_D(BUNDLED_FONT), BNDL_F_L(BUNDLED_FONT), 0, &entry->font))\n"
+        "\t\t{\n"
+        "\t\t\tentry->font = nullptr;\n"
+        "\t\t\tp->size_to_ppem.remove(key);\n"
+        "\t\t\texception = Exception(Exception::SDLError, \"failed to load font\");\n"
+        "\t\t\treturn nullptr;\n"
+        "\t\t}\n"
+        "\t}\n"
+    )
+    open_face_replacement = (
+        "#ifdef MKXPZ_RETRO\n"
+        "\tboost::optional<SharedFontStatePrivate::PoolEntry> entry;\n"
+        "\tif (family == \"\\x02\")\n"
+        "\t{\n"
+        "\t\tentry = SharedFontStatePrivate::PoolEntry();\n"
+        "\t\tif (FT_New_Memory_Face(p->library, p->extFallbackData.data(), (FT_Long)p->extFallbackData.size(), 0, &entry->font))\n"
+        "\t\t{\n"
+        "\t\t\tentry->font = nullptr;\n"
+        "\t\t\tp->extFallbackData.clear();\n"
+        "\t\t\tp->size_to_ppem.remove(key);\n"
+        "\t\t\texception = Exception(Exception::SDLError, \"failed to load external fallback font\");\n"
+        "\t\t\treturn nullptr;\n"
+        "\t\t}\n"
+        "\t\tif (!FT_IS_SCALABLE(entry->font) || !FT_Get_Sfnt_Table(entry->font, FT_SFNT_OS2) || !FT_Get_Sfnt_Table(entry->font, FT_SFNT_HHEA))\n"
+        "\t\t{\n"
+        "\t\t\tentry.reset();\n"
+        "\t\t\tp->extFallbackData.clear();\n"
+        "\t\t\tp->size_to_ppem.remove(key);\n"
+        "\t\t\texception = Exception(Exception::SDLError, \"unsupported external fallback font\");\n"
+        "\t\t\treturn nullptr;\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\telse if (family.empty())\n"
+        "\t{\n"
+        "\t\tentry = SharedFontStatePrivate::PoolEntry();\n"
+        "\t\tif (FT_New_Memory_Face(p->library, BNDL_F_D(BUNDLED_FONT), BNDL_F_L(BUNDLED_FONT), 0, &entry->font))\n"
+        "\t\t{\n"
+        "\t\t\tentry->font = nullptr;\n"
+        "\t\t\tp->size_to_ppem.remove(key);\n"
+        "\t\t\texception = Exception(Exception::SDLError, \"failed to load font\");\n"
+        "\t\t\treturn nullptr;\n"
+        "\t\t}\n"
         "\t}\n"
     )
     library_anchor = (
@@ -213,6 +350,13 @@ def patch_font(source: str) -> str:
         "#endif\n"
         "}\n"
         "\n"
+        "FT_Face SharedFontState::getExternalFallbackFont(int size, float hiresMult)\n"
+        "{\n"
+        "\tException unused;\n"
+        "\tFT_Face face = getFont(unused, \"\\x02\", size, hiresMult, 0);\n"
+        "\treturn unused.is_error() ? nullptr : face;\n"
+        "}\n"
+        "\n"
         "FT_Library SharedFontState::getLibrary() const noexcept\n"
         "{\n"
         "\treturn p->library;\n"
@@ -234,13 +378,21 @@ def patch_font(source: str) -> str:
         "{\n"
         "\treturn shState->fontState().getBundledFont(p->size, p->hiresMult);\n"
         "}\n"
+        "\n"
+        "FT_Face Font::getExternalFallbackSdlFont()\n"
+        "{\n"
+        "\treturn shState->fontState().getExternalFallbackFont(p->size, p->hiresMult);\n"
+        "}\n"
         "#endif // MKXPZ_RETRO\n"
         "\n"
         "#ifdef MKXPZ_RETRO\n"
         "#ifndef MKXPZ_SANDBOX_SERIAL_FONT_H\n"
     )
     for anchor, repl in (
+        (include_anchor, include_replacement),
+        (private_ctor_anchor, private_ctor_replacement),
         (get_font_anchor, get_font_replacement),
+        (open_face_anchor, open_face_replacement),
         (library_anchor, library_replacement),
         (font_sdl_anchor, font_sdl_replacement),
     ):
@@ -259,6 +411,7 @@ def patch_font_header(source: str) -> str:
     sfs_replacement = (
         "#ifdef MKXPZ_RETRO\n"
         "\tFT_Face getBundledFont(int size, float hiresMult);\n"
+        "\tFT_Face getExternalFallbackFont(int size, float hiresMult);\n"
         "\tFT_Library getLibrary() const noexcept;\n"
         "#endif // MKXPZ_RETRO\n"
     )
@@ -267,6 +420,7 @@ def patch_font_header(source: str) -> str:
         "\tgetSdlFont(Exception &exception, int outline_size);\n"
         "#ifdef MKXPZ_RETRO\n"
         "\tFT_Face getFallbackSdlFont();\n"
+        "\tFT_Face getExternalFallbackSdlFont();\n"
         "#endif // MKXPZ_RETRO\n"
     )
     if "getBundledFont" in source or source.count(sfs_anchor) != 1 or source.count(font_anchor) != 1:
@@ -276,7 +430,7 @@ def patch_font_header(source: str) -> str:
 
 def patch_bitmap_header(source: str) -> str:
     anchor = "\tSDL_Surface *drawTextInner(FT_Face font, const char *str, SDL_Color &c, size_t outline);\n"
-    replacement = "\tSDL_Surface *drawTextInner(FT_Face font, FT_Face fallback, const char *str, SDL_Color &c, size_t outline);\n"
+    replacement = "\tSDL_Surface *drawTextInner(FT_Face font, FT_Face fallback, FT_Face extFallback, const char *str, SDL_Color &c, size_t outline);\n"
     if source.count(anchor) != 1:
         raise ValueError("MKXP_CJK_BITMAP_HEADER_INVALID")
     return source.replace(anchor, replacement, 1)
@@ -291,14 +445,42 @@ def patch_bitmap(source: str) -> str:
             "{\n"
             "    const unsigned short bold_width = bold ? GET_BOLD_WIDTH(font) : 0;\n"
             "    const unsigned short italic_width = italic ? GET_ITALIC_WIDTH(font) : 0;",
-            "static inline FT_Face resolveGlyphFont(FT_Face primary, FT_Face fallback, uint32_t charcode)\n"
+            'extern "C" bool retrom_text_hook_font_priority(void) noexcept;\n'
+            "\n"
+            "static inline bool isCjkPriorityCodepoint(uint32_t charcode) noexcept\n"
             "{\n"
-            "    if (fallback && fallback != primary && FT_Get_Char_Index(primary, charcode) == 0 && FT_Get_Char_Index(fallback, charcode) != 0)\n"
+            "    return (charcode >= 0x3400 && charcode <= 0x4DBF)\n"
+            "        || (charcode >= 0x4E00 && charcode <= 0x9FFF)\n"
+            "        || (charcode >= 0xF900 && charcode <= 0xFAFF)\n"
+            "        || (charcode >= 0x20000 && charcode <= 0x323AF)\n"
+            "        || (charcode >= 0x2E80 && charcode <= 0x2FDF)\n"
+            "        || (charcode >= 0x3000 && charcode <= 0x303F)\n"
+            "        || (charcode >= 0xFF00 && charcode <= 0xFFEF)\n"
+            "        || charcode == 0x2014 || charcode == 0x2015\n"
+            "        || charcode == 0x2018 || charcode == 0x2019\n"
+            "        || charcode == 0x201C || charcode == 0x201D\n"
+            "        || charcode == 0x2026;\n"
+            "}\n"
+            "\n"
+            "static inline FT_Face resolveGlyphFont(FT_Face primary, FT_Face fallback, FT_Face extFallback, uint32_t charcode)\n"
+            "{\n"
+            "    if (retrom_text_hook_font_priority() && isCjkPriorityCodepoint(charcode))\n"
+            "    {\n"
+            "        if (extFallback && FT_Get_Char_Index(extFallback, charcode) != 0)\n"
+            "            return extFallback;\n"
+            "        if (fallback && FT_Get_Char_Index(fallback, charcode) != 0)\n"
+            "            return fallback;\n"
+            "    }\n"
+            "    if (FT_Get_Char_Index(primary, charcode) != 0)\n"
+            "        return primary;\n"
+            "    if (extFallback && extFallback != primary && FT_Get_Char_Index(extFallback, charcode) != 0)\n"
+            "        return extFallback;\n"
+            "    if (fallback && fallback != primary && FT_Get_Char_Index(fallback, charcode) != 0)\n"
             "        return fallback;\n"
             "    return primary;\n"
             "}\n"
             "\n"
-            "static std::pair<IntRect, size_t> textRect(FT_Face font, FT_Face fallback, const char *str, bool solid, bool bold, bool italic, int max_width = INT_MAX)\n"
+            "static std::pair<IntRect, size_t> textRect(FT_Face font, FT_Face fallback, FT_Face extFallback, const char *str, bool solid, bool bold, bool italic, int max_width = INT_MAX)\n"
             "{\n"
             "    const unsigned short bold_width = bold ? GET_BOLD_WIDTH(font) : 0;",
         ),
@@ -313,7 +495,7 @@ def patch_bitmap(source: str) -> str:
             "\n"
             "            glyph_x += font->glyph->advance.x / 64 + bold_width;\n"
             "            glyph_y += font->glyph->advance.y / 64;",
-            "            FT_Face active_font = resolveGlyphFont(font, fallback, charcode);\n"
+            "            FT_Face active_font = resolveGlyphFont(font, fallback, extFallback, charcode);\n"
             "            const unsigned short italic_width = italic ? GET_ITALIC_WIDTH(active_font) : 0;\n"
             "            if (FT_Load_Char(active_font, charcode, solid ? (FT_LOAD_DEFAULT | FT_LOAD_BITMAP_METRICS_ONLY | FT_LOAD_TARGET_MONO) : (FT_LOAD_DEFAULT | FT_LOAD_BITMAP_METRICS_ONLY | FT_LOAD_TARGET_NORMAL)))\n"
             "                continue;\n"
@@ -335,14 +517,14 @@ def patch_bitmap(source: str) -> str:
             "    const bool italic = p->font->getItalic();\n"
             "    const bool needs_transform = italic || outline > 0;\n"
             "    IntRect bitmapRect = textRect(font, str, solid, bold, italic).first;",
-            "SDL_Surface *Bitmap::drawTextInner(FT_Face font, FT_Face fallback, const char *str, SDL_Color &c, size_t outline)\n"
+            "SDL_Surface *Bitmap::drawTextInner(FT_Face font, FT_Face fallback, FT_Face extFallback, const char *str, SDL_Color &c, size_t outline)\n"
             "{\n"
             "    const bool solid = p->font->isSolid();\n"
             "    const bool bold = p->font->getBold();\n"
             "    const unsigned short bold_width = bold ? GET_BOLD_WIDTH(font) : 0;\n"
             "    const bool italic = p->font->getItalic();\n"
             "    const bool needs_transform = italic || outline > 0;\n"
-            "    IntRect bitmapRect = textRect(font, fallback, str, solid, bold, italic).first;",
+            "    IntRect bitmapRect = textRect(font, fallback, extFallback, str, solid, bold, italic).first;",
         ),
         (
             "            if (needs_transform)\n"
@@ -353,7 +535,7 @@ def patch_bitmap(source: str) -> str:
             "                    FT_Outline_Transform(&font->glyph->outline, &ITALIC_TRANSFORM);\n"
             "                if (FT_Get_Glyph(font->glyph, &glyph))\n"
             "                    continue;",
-            "            FT_Face active_font = resolveGlyphFont(font, fallback, charcode);\n"
+            "            FT_Face active_font = resolveGlyphFont(font, fallback, extFallback, charcode);\n"
             "            if (needs_transform)\n"
             "            {\n"
             "                if (FT_Load_Char(active_font, charcode, solid ? (FT_LOAD_DEFAULT | FT_LOAD_TARGET_MONO) : (FT_LOAD_DEFAULT | FT_LOAD_TARGET_NORMAL)))\n"
@@ -395,7 +577,8 @@ def patch_bitmap(source: str) -> str:
             "#else",
             "#ifdef MKXPZ_RETRO\n"
             "    FT_Face fallbackFont = p->font->getFallbackSdlFont();\n"
-            "    size_t charLimit = textRect(sdlFont, fallbackFont, str, false, false, false, std::min(width() - rect.x, rect.w) / squeezeLimit).second;\n"
+            "    FT_Face extFallbackFont = p->font->getExternalFallbackSdlFont();\n"
+            "    size_t charLimit = textRect(sdlFont, fallbackFont, extFallbackFont, str, false, false, false, std::min(width() - rect.x, rect.w) / squeezeLimit).second;\n"
             "#else",
         ),
         (
@@ -403,7 +586,7 @@ def patch_bitmap(source: str) -> str:
             "    txtSurf = drawTextInner(sdlFont, str, c, 0);\n"
             "#else",
             "#ifdef MKXPZ_RETRO\n"
-            "    txtSurf = drawTextInner(sdlFont, fallbackFont, str, c, 0);\n"
+            "    txtSurf = drawTextInner(sdlFont, fallbackFont, extFallbackFont, str, c, 0);\n"
             "#else",
         ),
         (
@@ -411,13 +594,14 @@ def patch_bitmap(source: str) -> str:
             "        outline = drawTextInner(sdlOutline, str, co, scaledOutlineSize);\n"
             "#else",
             "#ifdef MKXPZ_RETRO\n"
-            "        outline = drawTextInner(sdlOutline, fallbackFont, str, co, scaledOutlineSize);\n"
+            "        outline = drawTextInner(sdlOutline, fallbackFont, extFallbackFont, str, co, scaledOutlineSize);\n"
             "#else",
         ),
         (
             "    const IntRect rect = textRect(font, fixupString(str).c_str(), p->font->isSolid(), bold, italic).first;",
             "    FT_Face fallbackFont = p->font->getFallbackSdlFont();\n"
-            "    const IntRect rect = textRect(font, fallbackFont, fixupString(str).c_str(), p->font->isSolid(), bold, italic).first;",
+            "    FT_Face extFallbackFont = p->font->getExternalFallbackSdlFont();\n"
+            "    const IntRect rect = textRect(font, fallbackFont, extFallbackFont, fixupString(str).c_str(), p->font->isSolid(), bold, italic).first;",
         ),
     )
     for anchor, repl in replacements:
